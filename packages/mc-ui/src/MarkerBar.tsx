@@ -7,7 +7,7 @@ interface MarkerBarProps {
 }
 
 /**
- * どんじゃんけん演出: 先着が決まった瞬間だけ「自陣の端から一気に伸びる」スナップで見せ、
+ * どんじゃんけん演出: 初回の回答完了の瞬間だけ「自陣の端から一気に伸びる」スナップで見せ、
  * advancing中はサーバ権威の位置（`getMarkerPosition`）を毎フレーム補間して滑らかに追従させる。
  */
 export function MarkerBar({ state, clockOffset }: MarkerBarProps) {
@@ -49,7 +49,7 @@ export function MarkerBar({ state, clockOffset }: MarkerBarProps) {
   const renderPosition = snapFrom ?? getMarkerPosition(state, now);
   const percent = (renderPosition / state.config.laneLength) * 100;
   const hasStarted = state.movement.status !== "idle";
-  const arrivalTime = nextArrivalTime(state);
+  const arrivalTime = state.progress?.kind === "overtime" ? null : nextArrivalTime(state);
   const secondsToEdge =
     arrivalTime !== null ? Math.max(0, (arrivalTime - now) / 1000) : null;
   // advancing中は毎フレーム実位置を反映するので、CSS transitionに頼らず即時反映する
@@ -106,22 +106,41 @@ function statusTone(state: MatchState): "red" | "blue" | "neutral" {
 }
 
 /**
- * 短い一言ステータス。「🔴進行中」「🔵進行中」「両チーム回答中」「投票中」の
+ * 短い一言ステータス。「🔴進行中」「🔵進行中」「両チーム考え中」「投票中」の
  * トンマナに合わせる。到達までの残り秒数は進行中の場合のみ補足として括弧書きで添える
  * （secondsToEdgeを渡さない呼び出し元では括弧書きなしの短い形になる）。
- * NOMINATE(前進停止)と投票開始は同一アクションなので、「回答中」に相当する中間状態は存在しない:
- * movementがadvancingでなければidle(試合開始直後)かfrozen(同数書き直し直前)のいずれかで、
- * どちらも両チームがまだ書き終えていない「両チーム回答中」を意味する。
+ * 後攻のNOMINATE(前進停止)と投票開始は同一アクション。先答側だけは発表中を挟む。
+ * idle(試合開始直後)やfrozen(同数書き直し直前など)でも進行によって
+ * 両チームが考え中か、片方が発表中か、ラスト1答かを区別する。
  */
 export function describeStatus(state: MatchState, secondsToEdge: number | null = null): string {
   if (state.phase === "setup") return "準備中";
   if (state.phase === "finished") return "試合終了";
-  if (state.phase === "voting") return "投票中";
-  if (state.movement.status === "advancing" && state.advancingTeam) {
-    const countdown = secondsToEdge !== null ? `（残り${secondsToEdge.toFixed(1)}秒）` : "";
-    return `${teamEmoji(state.advancingTeam)}進行中${countdown}`;
+  if (state.phase === "decision") return "勝敗確認中";
+  const { progress } = state;
+  if (!progress) return "旧試合（閲覧専用）";
+  if (state.phase === "voting") {
+    if (progress.kind === "last") return "ラスト1答・投票中";
+    if (progress.kind === "overtime") return "延長・投票中";
+    return "投票中";
   }
-  return "両チーム回答中";
+  if (progress.kind === "presenting") {
+    const team = state.teams[progress.team];
+    const prefix = progress.expired ? "ラスト1答・" : "";
+    return `${prefix}${teamEmoji(progress.team)} ${team.members[team.nextRunnerIndex]} 発表中（相手は執筆可）`;
+  }
+  if (progress.kind === "lastAnswered") return "ラスト1答・発表済み";
+  if (progress.kind === "lastChoose") return "ラスト1答・時間切れ";
+  if (progress.kind === "last") {
+    const reason = { time: "時間切れ", edge: "端到達", both: "時間切れ・端到達" };
+    return "ラスト1答・" + reason[progress.cause];
+  }
+  if (state.movement.status === "advancing" && state.advancingTeam) {
+    const countdown = secondsToEdge !== null ? `（端まで${secondsToEdge.toFixed(1)}秒）` : "";
+    const prefix = progress.kind === "overtime" ? "延長・" : "";
+    return `${prefix}${teamEmoji(state.advancingTeam)}進行中${countdown}`;
+  }
+  return state.phase === "tie_writing" ? "同票・両チーム考え中" : "両チーム考え中";
 }
 
 function teamEmoji(team: TeamId): string {

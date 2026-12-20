@@ -241,7 +241,8 @@ button:disabled {
 
 .marker-bar__edge {
   font-size: 0.85rem;
-  white-space: nowrap;
+  max-width: 25%;
+  white-space: normal;
 }
 
 .marker-bar__rail {
@@ -334,11 +335,14 @@ button:disabled {
 
 .vote-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
-  gap: 1rem;
+  gap: 0.5rem;
 }
 
 .vote-form label {
+  flex: 1 1 7rem;
+  min-width: 0;
   margin-bottom: 0;
 }
 
@@ -583,4 +587,67 @@ button:disabled {
   color: #555;
   margin: -0.25rem 0 0.5rem;
   overflow-wrap: anywhere;
+}
+
+.app-header__row span,
+.match-controls,
+.ops-panel,
+.projection {
+  overflow-wrap: anywhere;
+}
+
+fieldset,
+.app-layout__main,
+.app-layout__side,
+.projection__next-writer {
+  min-width: 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.actions > button, .vote-form button {
+  margin: 0;
+  max-width: 100%;
+}
+
+.actions > .audience-tally, .voting-controls {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.result-dialog {
+  box-sizing: border-box;
+  width: min(28rem, 92vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  border: 1px solid #666;
+  border-radius: 12px;
+  padding: 1.25rem;
+}
+
+.result-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.result-dialog input {
+  display: inline-block;
+  width: auto;
+  margin-right: 0.5rem;
+}
+
+.result-dialog label {
+  padding: 0.4rem;
+}
+
+@media (max-height: 800px) {
+  .projection { padding-block: 0; }
+  .projection__topic, .projection__qr, .projection__winner { margin-block: 0.5rem; }
+  .projection__topic { font-size: 1.4rem; padding-block: 0.4rem; }
+  .projection__qr svg { width: 156px; height: 156px; }
+  .projection__qr p { margin: 0; }
 }

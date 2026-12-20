@@ -28,10 +28,19 @@ export function ProjectionView({ serverUrl, audienceBaseUrl, matchId }: Projecti
   }
 
   const writers = currentWriters(state);
-  const nextWriterFor = (team: TeamId) => writers.find((w) => w.team === team)?.name ?? null;
+  const presenting = (team: TeamId) => state.progress?.kind === "presenting" && state.progress.team === team;
+  const nextWriterFor = (team: TeamId) => {
+    if (presenting(team)) return state.teams[team].members[state.teams[team].nextRunnerIndex];
+    return writers.find(w => w.team === team)?.name ?? state.currentAnswerer[team] ?? "-";
+  };
+  const label = (team: TeamId) => {
+    if (presenting(team)) return "発表中";
+    return writers.some(w => w.team === team) ? "次の回答者" : "今の回答者";
+  };
 
   return (
     <main className="projection">
+      {status === "closed" && <p className="error">切断・再接続待ち</p>}
       <div className="projection__timer">
         <MatchTimer state={state} clockOffset={clockOffset} />
       </div>
@@ -42,11 +51,11 @@ export function ProjectionView({ serverUrl, audienceBaseUrl, matchId }: Projecti
       <MarkerBar state={state} clockOffset={clockOffset} />
       <div className="projection__next-writers">
         <div className="projection__next-writer projection__next-writer--red">
-          <span className="projection__next-writer-label">次の回答者</span>
+          <span className="projection__next-writer-label">{label("red")}</span>
           <span className="projection__next-writer-name">{nextWriterFor("red") ?? "-"}</span>
         </div>
         <div className="projection__next-writer projection__next-writer--blue">
-          <span className="projection__next-writer-label">次の回答者</span>
+          <span className="projection__next-writer-label">{label("blue")}</span>
           <span className="projection__next-writer-name">{nextWriterFor("blue") ?? "-"}</span>
         </div>
       </div>

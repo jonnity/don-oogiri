@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   createMatch,
+  checkTimers,
+  allowedResults,
   currentWriter,
   currentWriters,
   getMarkerPosition,
@@ -92,13 +94,29 @@ describe("createMatch", () => {
   });
 });
 
+function answer(state: MatchState, team: "red" | "blue", now: number) {
+  const presenting = transition(state, { type: "NOMINATE_FIRST", team }, now);
+  expect(presenting.movement).toEqual(state.movement);
+  expect(currentWriter(presenting)?.team).toBe(team === "red" ? "blue" : "red");
+  return transition(presenting, { type: "COMPLETE_FIRST_ANSWER" }, now);
+}
+
+function confirm(state: MatchState, now: number) {
+  expect(state.phase).toBe("decision");
+  expect(state.winner).toBeNull();
+  expect(state.matchEndReason).toBeNull();
+  return transition(state, {
+    type: "CONFIRM_MATCH_RESULT", decisionId: state.decisionId, result: allowedResults(state)[0]!,
+  }, now);
+}
+
 describe("initial_writing", () => {
-  it("first team to finish becomes tentative advancing and starts moving immediately", () => {
+  it("先答側の指名後、回答完了で前進する", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
     expect(match.phase).toBe("initial_writing");
 
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 1_000);
+    match = answer(match, "red", 1_000);
     expect(match.advancingTeam).toBe("red");
     expect(match.defendingTeam).toBe("blue");
     expect(match.movement.status).toBe("advancing");
@@ -110,11 +128,11 @@ describe("initial_writing", () => {
     expect(posLater).toBeGreaterThan(50);
   });
 
-  it("rejects a second FIRST_DONE", () => {
+  it("rejects a second NOMINATE_FIRST", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
-    expect(() => transition(match, { type: "FIRST_DONE", team: "blue" }, 0)).toThrow(
+    match = answer(match, "red", 0);
+    expect(() => transition(match, { type: "NOMINATE_FIRST", team: "blue" }, 0)).toThrow(
       IllegalTransitionError,
     );
   });
@@ -122,7 +140,7 @@ describe("initial_writing", () => {
   it("NOMINATE freezes the marker at its current interpolated position and opens voting immediately", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     // speed = 50 / 90000 per ms. after 9000ms -> +5
     match = transition(match, { type: "NOMINATE" }, 9_000);
     expect(match.movement).toEqual({ status: "frozen", position: 55 });
@@ -138,12 +156,12 @@ describe("initial_writing", () => {
 function toVoting(advancingFirst: "red" | "blue", nominateAt = 9_000): MatchState {
   let match = newMatch();
   match = transition(match, { type: "START_MATCH" }, 0);
-  match = transition(match, { type: "FIRST_DONE", team: advancingFirst }, 0);
+  match = answer(match, advancingFirst, 0);
   match = transition(match, { type: "NOMINATE" }, nominateAt);
   return match;
 }
 
-describe("VOTE_RESULT — advancing side wins (including ties)", () => {
+describe("VOTE_RESULT — advancing side wins", () => {
   it("keeps the same advancing team and resumes advancing from the frozen position", () => {
     let match = toVoting("red");
     const frozenPosition = 55; // 9s * (50/90000) = 5 -> 50+5
@@ -178,7 +196,7 @@ describe("VOTE_RESULT — a tie (defense success, both teams rewrite)", () => {
     expect(match.phase).toBe("tie_writing");
     expect(match.advancingTeam).toBeNull();
     expect(match.defendingTeam).toBeNull();
-    expect(match.bothWritingFirstDone).toBe(false);
+    expect(match.progress.kind).toBe("thinking");
     expect(match.movement).toEqual({ status: "frozen", position: frozenPosition });
     // 位置は保持されたまま(前進も反転もしていない)ので同じ位置のままstillに見える
     expect(getMarkerPosition(match, 999_999)).toBe(frozenPosition);
@@ -193,15 +211,15 @@ describe("VOTE_RESULT — a tie (defense success, both teams rewrite)", () => {
     expect(match.teams.blue.nextRunnerIndex).toBe(1);
   });
 
-  it("both teams can FIRST_DONE again in tie_writing, starting the winner from the tied position (not center)", () => {
+  it("both teams can NOMINATE_FIRST again in tie_writing, starting the winner from the tied position (not center)", () => {
     let match = toVoting("red");
     match = transition(match, { type: "VOTE_RESULT", redVotes: 4, blueVotes: 4 }, 13_000);
     const tiedPosition = 55;
 
-    match = transition(match, { type: "FIRST_DONE", team: "blue" }, 14_000);
+    match = answer(match, "blue", 14_000);
     expect(match.advancingTeam).toBe("blue");
     expect(match.defendingTeam).toBe("red");
-    expect(match.bothWritingFirstDone).toBe(true);
+    expect(match.progress.kind).toBe("regular");
     expect(match.movement).toMatchObject({
       status: "advancing",
       startPosition: tiedPosition,
@@ -212,11 +230,11 @@ describe("VOTE_RESULT — a tie (defense success, both teams rewrite)", () => {
     expect(getMarkerPosition(match, 14_000)).toBe(tiedPosition);
   });
 
-  it("rejects a second FIRST_DONE within the same tie_writing round", () => {
+  it("rejects a second NOMINATE_FIRST within the same tie_writing round", () => {
     let match = toVoting("red");
     match = transition(match, { type: "VOTE_RESULT", redVotes: 4, blueVotes: 4 }, 13_000);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 14_000);
-    expect(() => transition(match, { type: "FIRST_DONE", team: "blue" }, 14_000)).toThrow(
+    match = answer(match, "red", 14_000);
+    expect(() => transition(match, { type: "NOMINATE_FIRST", team: "blue" }, 14_000)).toThrow(
       IllegalTransitionError,
     );
   });
@@ -224,7 +242,7 @@ describe("VOTE_RESULT — a tie (defense success, both teams rewrite)", () => {
   it("completes a full tie_writing round back into voting", () => {
     let match = toVoting("red");
     match = transition(match, { type: "VOTE_RESULT", redVotes: 4, blueVotes: 4 }, 13_000);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 14_000);
+    match = answer(match, "red", 14_000);
     match = transition(match, { type: "NOMINATE" }, 15_000);
     expect(match.phase).toBe("voting");
   });
@@ -269,10 +287,10 @@ describe("VOTE_RESULT — defending side wins (reversal)", () => {
 });
 
 describe("marker arrival at the edge", () => {
-  it("finishes the match immediately when the marker reaches the opponent's edge while advancing (no vote needed)", () => {
+  it("右端で最後の指名と集計、確認を経て終了する", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     // red advances from 50 toward 100 at 50/90000 per ms -> reaches 100 after 90_000ms
     const beforeArrival = transition(match, { type: "NOMINATE" }, 89_000);
     expect(beforeArrival.phase).toBe("voting"); // 到達前ならNOMINATEは通常通り投票を開ける（まだfinishedではない）
@@ -283,13 +301,15 @@ describe("marker arrival at the edge", () => {
     // frozen position was 50 + (10000 * 50/90000) = ~55.56, resumes advancing from there
     expect(match.phase).toBe("challenge_writing");
 
-    // 端(100)に到達する時刻を計算し、その時点以降でチェックすると即finishedになる
+    // 端(100)に到達する時刻を計算し、その時点以降でチェックすると最後の指名を受けられる
     const distanceLeft = 100 - (match.movement as { startPosition: number }).startPosition;
     const speed = 50 / 90_000;
     const timeToEdge = distanceLeft / speed;
     const nowAtEdge = 12_000 + timeToEdge + 1;
 
-    const finished = transition(match, { type: "NOMINATE" }, nowAtEdge);
+    const voting = transition(match, { type: "NOMINATE" }, nowAtEdge);
+    expect(voting.progress).toEqual({ kind: "last", cause: "edge" });
+    const finished = confirm(transition(voting, { type: "CLOSE_VOTING" }, nowAtEdge), nowAtEdge);
     expect(finished.phase).toBe("finished");
     expect(finished.winner).toBe("red");
     expect(finished.movement).toMatchObject({ status: "frozen", position: 100 });
@@ -298,7 +318,7 @@ describe("marker arrival at the edge", () => {
   it("finishes with the correct winner when blue pushes the marker down to 0", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "blue" }, 0);
+    match = answer(match, "blue", 0);
     match = transition(match, { type: "NOMINATE" }, 9_000);
     match = transition(match, { type: "VOTE_RESULT", redVotes: 1, blueVotes: 9 }, 11_000);
     expect(match.advancingTeam).toBe("blue");
@@ -308,7 +328,9 @@ describe("marker arrival at the edge", () => {
     const timeToEdge = startPosition / speed;
     const nowAtEdge = 11_000 + timeToEdge + 1;
 
-    const finished = transition(match, { type: "NOMINATE" }, nowAtEdge);
+    const voting = transition(match, { type: "NOMINATE" }, nowAtEdge);
+    expect(voting.progress).toEqual({ kind: "last", cause: "edge" });
+    const finished = confirm(transition(voting, { type: "CLOSE_VOTING" }, nowAtEdge), nowAtEdge);
     expect(finished.phase).toBe("finished");
     expect(finished.winner).toBe("blue");
     expect(finished.movement).toMatchObject({ status: "frozen", position: 0 });
@@ -317,8 +339,9 @@ describe("marker arrival at the edge", () => {
   it("does not allow further transitions once finished", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(match, { type: "NOMINATE" }, 90_000);
+    match = confirm(transition(match, { type: "CLOSE_VOTING" }, 90_000), 90_000);
     expect(match.phase).toBe("finished");
     expect(() =>
       transition(match, { type: "VOTE_RESULT", redVotes: 0, blueVotes: 0 }, 90_001),
@@ -336,7 +359,7 @@ describe("currentWriter", () => {
   it("identifies the trailing team's writer once the first team is done", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     expect(currentWriter(match)).toEqual({ team: "blue", name: "青1" });
   });
 
@@ -375,7 +398,7 @@ describe("currentWriters", () => {
   it("returns a single entry once one side is done writing", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     expect(currentWriters(match)).toEqual([{ team: "blue", name: "青1" }]);
   });
 
@@ -391,7 +414,7 @@ describe("currentAnswerer (今の回答者)", () => {
     expect(match.currentAnswerer).toEqual({ red: null, blue: null });
   });
 
-  it("records the champion's writer via FIRST_DONE and the challenger's writer via NOMINATE", () => {
+  it("records the champion's writer via COMPLETE_FIRST_ANSWER and the challenger's writer via NOMINATE", () => {
     let match = toVoting("red");
     expect(match.currentAnswerer).toEqual({ red: "赤1", blue: "青1" });
   });
@@ -410,13 +433,13 @@ describe("currentAnswerer (今の回答者)", () => {
     expect(match.currentAnswerer).toEqual({ red: "赤1", blue: "青1" }); // blueの回答はそのまま新チャンピオン回答に
   });
 
-  it("on a tie, keeps the previous answerers visible until each team finishes rewriting", () => {
+  it("通常同票では前の回答者を空にして書き直す", () => {
     let match = toVoting("red");
     match = transition(match, { type: "VOTE_RESULT", redVotes: 4, blueVotes: 4 }, 13_000);
-    expect(match.currentAnswerer).toEqual({ red: "赤1", blue: "青1" }); // 直前の回答者がまだ表示され続ける
+    expect(match.currentAnswerer).toEqual({ red: null, blue: null }); // 直前の回答者の表示を解除する
 
-    match = transition(match, { type: "FIRST_DONE", team: "blue" }, 14_000);
-    expect(match.currentAnswerer).toEqual({ red: "赤1", blue: "青2" }); // blueだけ更新される
+    match = answer(match, "blue", 14_000);
+    expect(match.currentAnswerer).toEqual({ red: null, blue: "青2" }); // blueだけ更新される
     match = transition(match, { type: "NOMINATE" }, 15_000);
     expect(match.currentAnswerer).toEqual({ red: "赤2", blue: "青2" }); // redも書き終えて更新される
   });
@@ -432,7 +455,7 @@ describe("audience voting", () => {
   it("AUDIENCE_VOTE_CAST is rejected outside the voting phase", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     expect(() =>
       transition(match, { type: "AUDIENCE_VOTE_CAST", team: "red" }, 1_000),
     ).toThrow(IllegalTransitionError);
@@ -535,7 +558,7 @@ describe("SET_SPEED_MULTIPLIER", () => {
   it("keeps the interpolated position continuous across a live speed change while advancing", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     const posBefore = getMarkerPosition(match, 9_000);
 
     match = transition(
@@ -562,7 +585,7 @@ describe("SET_SPEED_MULTIPLIER", () => {
   it("updates the alarm arrival time (nextArrivalTime) to reflect the new speed", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     const arrivalAt1x = nextArrivalTime(match)!;
 
     match = transition(
@@ -589,7 +612,7 @@ describe("CORRECT_MARKER_POSITION", () => {
   it("rebases an advancing marker so its position stays continuous going forward", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(
       match,
       { type: "CORRECT_MARKER_POSITION", position: 80 },
@@ -599,17 +622,17 @@ describe("CORRECT_MARKER_POSITION", () => {
     expect(getMarkerPosition(match, 10_000)).toBeGreaterThan(80);
   });
 
-  it("clamps out-of-range values and finishes the match if the correction reaches the edge while advancing", () => {
+  it("範囲外を端に丸めてラスト1答を残す", () => {
     let match = newMatch();
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(
       match,
       { type: "CORRECT_MARKER_POSITION", position: 999 },
       9_000,
     );
-    expect(match.phase).toBe("finished");
-    expect(match.winner).toBe("red");
+    expect(match.progress).toEqual({ kind: "last", cause: "edge" });
+    expect(match.winner).toBeNull();
   });
 
   it("rejects correction while idle (no marker has moved yet)", () => {
@@ -633,7 +656,7 @@ describe("RESET_MATCH", () => {
     expect(match.movement).toEqual({ status: "idle" });
     expect(match.advancingTeam).toBeNull();
     expect(match.defendingTeam).toBeNull();
-    expect(match.bothWritingFirstDone).toBe(false);
+    expect(match.progress.kind).toBe("inactive");
     expect(match.winner).toBeNull();
     expect(match.currentAnswerer).toEqual({ red: null, blue: null });
     expect(match.audienceVotes).toEqual({ red: 0, blue: 0 });
@@ -717,17 +740,17 @@ function newTlMatch(matchTimeLimitMs: number): MatchState {
 }
 
 describe("match time limit", () => {
-  it("grants a last answer past expiry (NOMINATE always succeeds), then finishes once the following vote confirms a stable leader", () => {
+  it("grants a last answer past expiry (NOMINATE always succeeds), then waits for MC confirmation", () => {
     let match = newTlMatch(20_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     // speed = 50/90000 per ms; at t=20000 position = 50 + 20000*(50/90000) ≈ 61.11 (budget already exhausted)
     match = transition(match, { type: "NOMINATE" }, 20_000);
     expect(match.phase).toBe("voting"); // NOMINATE was honored despite time being up ("last answer")
 
     // red (already the lane leader) wins the vote outright: no reversal, stable state, so this is
-    // the checkpoint where the exhausted budget is finally acted on.
-    const finished = transition(match, { type: "VOTE_RESULT", redVotes: 5, blueVotes: 1 }, 20_000);
+    // the checkpoint where the result is proposed to the MC.
+    const finished = confirm(transition(match, { type: "VOTE_RESULT", redVotes: 5, blueVotes: 1 }, 20_000), 20_000);
     expect(finished.phase).toBe("finished");
     expect(finished.winner).toBe("red");
     expect(finished.matchEndReason).toBe("time_limit");
@@ -737,11 +760,11 @@ describe("match time limit", () => {
   it("resolves correctly even after a very long voting deliberation, since voting itself never consumes budget", () => {
     let match = newTlMatch(5_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(match, { type: "NOMINATE" }, 5_000); // exhausts the budget exactly, freezes at 52.78
     expect(match.phase).toBe("voting");
     // a long audience deliberation before CLOSE_VOTING must not matter: voting doesn't consume budget
-    const finished = transition(match, { type: "CLOSE_VOTING" }, 999_000);
+    const finished = confirm(transition(match, { type: "CLOSE_VOTING" }, 999_000), 999_000);
     expect(finished.phase).toBe("finished");
     expect(finished.matchEndReason).toBe("time_limit");
   });
@@ -749,7 +772,7 @@ describe("match time limit", () => {
   it("continues in sudden death across multiple rounds while the trailing side is the one advancing, then finishes once they cross back into the lead", () => {
     let match = newTlMatch(10_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(match, { type: "NOMINATE" }, 9_000); // frozen at 55, budget not yet exhausted (1000ms left)
 
     // blue wins the vote (reversal): blue becomes advancingTeam, resuming from 55 toward 0.
@@ -768,47 +791,48 @@ describe("match time limit", () => {
     expect(match.advancingTeam).toBe("blue");
 
     // blue keeps pushing and eventually crosses center (at t≈18_000). red's writer nominates
-    // again once blue has clearly taken the lead (t=20_000, position ≈48.89) and loses again:
-    // blue is now both advancing AND the lane leader — stable — so this is where it finally ends.
-    match = transition(match, { type: "NOMINATE" }, 20_000);
+    // again before blue takes the lead and loses again. Once blue crosses center,
+    // blue is both advancing AND the lane leader — this is where it automatically ends.
+    match = transition(match, { type: "NOMINATE" }, 15_000);
     expect(match.phase).toBe("voting");
-    const finished = transition(match, { type: "VOTE_RESULT", redVotes: 1, blueVotes: 5 }, 20_000);
+    match = transition(match, { type: "VOTE_RESULT", redVotes: 1, blueVotes: 5 }, 15_000);
+    const finished = checkTimers(match, 20_000);
     expect(finished.phase).toBe("finished");
     expect(finished.matchEndReason).toBe("time_limit");
     expect(finished.winner).toBe("blue");
   });
 
-  it("finishes immediately on an exhausted tie, crediting whichever side occupies more of the lane (nobody is actively contesting it)", () => {
+  it("waits for MC confirmation on an exhausted tie, crediting whichever side occupies more of the lane (nobody is actively contesting it)", () => {
     let match = newTlMatch(5_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
-    match = transition(match, { type: "NOMINATE" }, 6_000); // frozen at 53.33, budget exhausted
-    const finished = transition(match, { type: "VOTE_RESULT", redVotes: 3, blueVotes: 3 }, 6_000);
+    match = answer(match, "red", 0);
+    match = transition(match, { type: "NOMINATE" }, 6_000); // frozen at 52.78, budget exhausted
+    const finished = confirm(transition(match, { type: "VOTE_RESULT", redVotes: 3, blueVotes: 3 }, 6_000), 6_000);
     expect(finished.phase).toBe("finished");
     expect(finished.matchEndReason).toBe("time_limit");
     expect(finished.winner).toBe("red");
     expect(finished.movement).toMatchObject({ status: "frozen" });
   });
 
-  it("still lets arrival decide unconditionally, even mid sudden-death with an exhausted budget", () => {
+  it("遅延で端を過ぎても最初の中央越えで決着する", () => {
     let match = newTlMatch(1_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
-    match = transition(match, { type: "NOMINATE" }, 9_000); // frozen at 55, well past the 1000ms budget
-    // blue wins the vote (reversal), still a comeback (55 > center) so time_limit doesn't fire here
+    match = answer(match, "red", 0);
+    match = transition(match, { type: "NOMINATE" }, 9_000); // frozen at expiry, well past the 1000ms budget
+    // blue wins the vote (reversal), still a comeback (position > center) so time_limit doesn't fire here
     match = transition(match, { type: "VOTE_RESULT", redVotes: 1, blueVotes: 9 }, 9_000);
     expect(match.phase).toBe("challenge_writing");
-    // left untouched, blue's push eventually reaches the far edge (0) — arrival always wins outright
+    // left untouched, blue's push eventually reaches the far edge (0) — the earlier center crossing wins
     const finished = transition(match, { type: "SET_TOPIC", topic: "確認" }, 9_000 + 55 * 1_800);
     expect(finished.phase).toBe("finished");
-    expect(finished.matchEndReason).toBe("arrival");
+    expect(finished.matchEndReason).toBe("time_limit");
     expect(finished.winner).toBe("blue");
   });
 
   it("clears matchStartTime, matchEndReason and the consumed budget on RESET_MATCH, and restarts the clock on the next START_MATCH", () => {
     let match = newTlMatch(5_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(match, { type: "RESET_MATCH" }, 100);
     expect(match.matchStartTime).toBeNull();
     expect(match.matchEndReason).toBeNull();
@@ -822,7 +846,7 @@ describe("match time limit", () => {
   it("resets matchStartTime, matchEndReason and the consumed budget for the fresh match on NEW_MATCH", () => {
     let match = newTlMatch(5_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(
       match,
       {
@@ -844,7 +868,7 @@ describe("time limit budget survives startTime rebases", () => {
   it("SET_SPEED_MULTIPLIER folds the in-flight advancing segment instead of refunding it", () => {
     let match = newTlMatch(20_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     expect(matchTimeLimitRemainingMs(match, 10_000)).toBe(10_000); // 10s consumed so far
 
     match = transition(match, { type: "SET_SPEED_MULTIPLIER", multiplier: 5 }, 10_000);
@@ -858,7 +882,7 @@ describe("time limit budget survives startTime rebases", () => {
   it("CORRECT_MARKER_POSITION folds the in-flight advancing segment instead of refunding it", () => {
     let match = newTlMatch(20_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(match, { type: "CORRECT_MARKER_POSITION", position: 80 }, 7_000);
     expect(matchTimeLimitRemainingMs(match, 7_000)).toBe(13_000);
     expect(matchTimeLimitRemainingMs(match, 9_000)).toBe(11_000);
@@ -880,7 +904,7 @@ describe("matchTimeLimitRemainingMs", () => {
   it("is static while paused (frozen during voting), regardless of how much wall-clock time passes", () => {
     let match = newTlMatch(5_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(match, { type: "NOMINATE" }, 1_000);
     expect(matchTimeLimitRemainingMs(match, 1_000)).toBe(4_000);
     expect(matchTimeLimitRemainingMs(match, 500_000)).toBe(4_000);
@@ -889,7 +913,7 @@ describe("matchTimeLimitRemainingMs", () => {
   it("ticks down in real time while advancing", () => {
     let match = newTlMatch(5_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     expect(matchTimeLimitRemainingMs(match, 0)).toBe(5_000);
     expect(matchTimeLimitRemainingMs(match, 2_000)).toBe(3_000);
   });
@@ -897,24 +921,24 @@ describe("matchTimeLimitRemainingMs", () => {
   it("clamps at 0 rather than going negative once advancing runs well past the budget", () => {
     let match = newTlMatch(5_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     expect(matchTimeLimitRemainingMs(match, 999_999)).toBe(0);
   });
 });
 
 describe("nextWakeTime", () => {
-  it("returns the marker's arrival time while advancing, regardless of any configured time limit", () => {
+  it("端より先に時間切れを予約する", () => {
     let match = newTlMatch(5_000); // time limit far earlier than arrival at the edge (~90s)
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
-    expect(nextWakeTime(match)).toBe(nextArrivalTime(match));
+    match = answer(match, "red", 0);
+    expect(nextWakeTime(match)).toBe(5_000);
     expect(nextWakeTime(match)).not.toBeNull();
   });
 
-  it("returns null while frozen (voting), even with an exhausted time limit — time-limit endings are only decided at vote resolution, never by alarm", () => {
+  it("returns null while frozen (voting), even with an exhausted time limit", () => {
     let match = newTlMatch(5_000);
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(match, { type: "NOMINATE" }, 6_000); // budget exhausted, but frozen (voting)
     expect(match.phase).toBe("voting");
     expect(nextWakeTime(match)).toBeNull();
@@ -928,10 +952,164 @@ describe("nextWakeTime", () => {
   it("returns null once the match has finished via marker arrival while a time limit was configured", () => {
     let match = newTlMatch(200_000); // time limit far later than arrival at the edge (~90s)
     match = transition(match, { type: "START_MATCH" }, 0);
-    match = transition(match, { type: "FIRST_DONE", team: "red" }, 0);
+    match = answer(match, "red", 0);
     match = transition(match, { type: "NOMINATE" }, 90_000); // reaches the edge (100)
+    match = confirm(transition(match, { type: "CLOSE_VOTING" }, 90_000), 90_000);
     expect(match.phase).toBe("finished");
     expect(match.matchEndReason).toBe("arrival");
     expect(nextWakeTime(match)).toBeNull();
   });
+});
+
+describe.each(["red", "blue"] as const)("ラスト1答と延長（先答 %s）", (team) => {
+  const other = team === "red" ? "blue" : "red";
+  const win = (winner: "red" | "blue") => ({
+    type: "VOTE_RESULT", redVotes: Number(winner === "red"), blueVotes: Number(winner === "blue"),
+  } as const);
+  function start(limit: number | null) {
+    const config = { ...CONFIG, matchTimeLimitMs: limit, centerToEdgeMs: 50_000 };
+    return transition({ ...newMatch(), config }, { type: "START_MATCH" }, 0);
+  }
+  const nominate = { type: "NOMINATE" } as const;
+  const close = { type: "CLOSE_VOTING" } as const;
+
+  it("指名と発表完了を分け、誤操作・旧イベントを拒否する", () => {
+    const thinking = start(5000);
+    const first = { type: "NOMINATE_FIRST", team } as const;
+    const complete = { type: "COMPLETE_FIRST_ANSWER" } as const;
+    const presenting = transition(thinking, first, 1000);
+    expect(matchTimeLimitRemainingMs(presenting, 99_000)).toBe(4000);
+    expect(nextWakeTime(presenting)).toBeNull();
+    expect(currentWriters(presenting).map(w => w.team)).toEqual([other]);
+    const moving = transition(presenting, complete, 99_000);
+    expect(nextWakeTime(moving)).toBe(103_000);
+    for (const [state, event] of [[thinking, complete], [thinking, { type: "FIRST_DONE", team }],
+      [thinking, { ...first, team: "bad" }], [presenting, first], [presenting, nominate],
+      [moving, complete], [moving, close]] as const) {
+      expect(() => transition(state, event as Parameters<typeof transition>[1], 1000)).toThrow(IllegalTransitionError);
+    }
+  });
+
+  it.each([false, true])("思考中の時間切れで単独裁定と追加指名を排他にする（同票後 %s）", (tie) => {
+    let state = start(5000);
+    if (tie) state = transition(transition(answer(state, team, 0), nominate, 1000), close, 1000);
+    expect(checkTimers(state, 4999)).toBe(state);
+    expect(checkTimers(state, 5000).progress.kind).toBe("lastChoose");
+    const solo = answer(state, team, 5000);
+    expect(currentWriters(solo)).toEqual([]);
+    expect(solo.progress).toEqual({ kind: "lastAnswered", team });
+    expect(solo.votingRoundId).toBe(Number(tie));
+    expect(allowedResults(solo)).toEqual(["red", "blue", "draw"]);
+    const voting = transition(solo, nominate, 6000);
+    expect(voting.votingRoundId).toBe(solo.votingRoundId + 1);
+    const decision = transition(voting, close, 7000);
+    expect(allowedResults(decision)).toEqual([tie ? team : "draw"]);
+    expect(transition(voting, win(other), 7000).progress.kind).toBe(tie ? "overtime" : "decision");
+    for (const result of allowedResults(solo)) {
+      const event = { type: "CONFIRM_MATCH_RESULT", result, decisionId: solo.decisionId } as const;
+      const end = transition(solo, event, 6100);
+      expect(end.winner).toBe(result === "draw" ? null : result);
+      for (const invalid of [voting, decision, end, transition(end, { type: "RESET_MATCH" }, 8000)]) {
+        expect(() => transition(invalid, event, 8000)).toThrow(IllegalTransitionError);
+      }
+    }
+    expect(() => transition(decision, {
+      type: "CONFIRM_MATCH_RESULT", decisionId: decision.decisionId, result: other,
+    }, 8000)).toThrow(IllegalTransitionError);
+  });
+
+  it.each([null, 50_001, 50_000, 49_999])("最初の境界でだけ止まり、内向きに再開できる（%s）", (limit) => {
+    const moving = answer(start(limit), team, 0);
+    const last = checkTimers(moving, 999_000);
+    let cause = "edge";
+    if (limit === 50_000) cause = "both";
+    if (limit === 49_999) cause = "time";
+    expect(last.progress).toEqual({ kind: "last", cause });
+    expect(nextWakeTime(last)).toBeNull();
+    expect(checkTimers(last, 1_000_000)).toBe(last);
+    const voting = transition(moving, nominate, 999_000);
+    expect(voting.progress).toEqual(last.progress);
+    for (const event of [win(team), close]) {
+      const decision = transition(voting, event, 999_000);
+      expect(allowedResults(decision)).toEqual([team]);
+      expect(decision.teams).toEqual(voting.teams);
+      expect(confirm(decision, 999_000).matchEndReason).toBe(cause === "edge" ? "arrival" : "time_limit");
+    }
+    const back = transition(voting, win(other), 999_000);
+    expect(back.progress.kind).toBe(cause === "edge" ? "regular" : "overtime");
+    expect(checkTimers(back, 999_000)).toBe(back);
+  });
+
+  it("中央一致ではまだ指名でき、最初に越えたmsでのみ自動終了する", () => {
+    const voting = transition(answer(start(5000), team, 0), nominate, 5000);
+    const overtime = transition(voting, win(other), 6000);
+    expect(nextWakeTime(overtime)).toBe(11_001);
+    expect(checkTimers(overtime, 11_000)).toBe(overtime);
+    expect(getMarkerPosition(overtime, 11_000)).toBe(50);
+    for (const at of [10_999, 11_000]) {
+      const vote = transition(overtime, nominate, at);
+      expect(allowedResults(transition(vote, close, at))).toEqual([at === 11_000 ? "draw" : team]);
+      expect(allowedResults(transition(vote, win(team), at))).toEqual([team]);
+      expect(transition(vote, win(other), at).progress.kind).toBe(at === 11_000 ? "decision" : "overtime");
+    }
+    expect(() => transition(overtime, nominate, 11_001)).toThrow(IllegalTransitionError);
+    const end = checkTimers(overtime, 999_999);
+    expect(end.winner).toBe(other);
+    expect(getMarkerPosition(end, 999_999)).toBeCloseTo(team === "red" ? 49.999 : 50.001, 9);
+    const fast = transition(overtime, { type: "SET_SPEED_MULTIPLIER", multiplier: 100_000 }, 6000);
+    expect(checkTimers(fast, 6001).winner).toBe(other);
+    expect(nextWakeTime(transition(overtime, { type: "SET_SPEED_MULTIPLIER", multiplier: 3 }, 6000))).toBe(7667);
+  });
+
+  it("両端・同票後・時間切れ後も補正でき、投票中は票と番号を保持する", () => {
+    const correct = (position: number) => ({ type: "CORRECT_MARKER_POSITION", position } as const);
+    const moving = answer(start(5000), team, 0);
+    const edge = team === "red" ? 100 : 0;
+    expect(transition(moving, correct(100 - edge), 500).movement.status).toBe("advancing");
+    const vote = transition(transition(moving, nominate, 1000), { type: "AUDIENCE_VOTE_CAST", team }, 1000);
+    const corrected = transition(vote, correct(edge), 2000);
+    expect(corrected.progress).toEqual({ kind: "last", cause: "edge" });
+    expect(corrected.audienceVotes).toEqual(vote.audienceVotes);
+    expect(corrected.votingRoundId).toBe(vote.votingRoundId);
+    const tied = transition(vote, { type: "VOTE_RESULT", redVotes: 1, blueVotes: 1 }, 2000);
+    for (const state of [tied, checkTimers(moving, 5000), checkTimers(tied, 6000)]) {
+      expect(getMarkerPosition(transition(state, correct(20), 3000), 3000)).toBe(20);
+    }
+  });
+});
+
+it.each([-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])("不正な手入力票数を拒否する（%s）", (n) => {
+  for (const red of [false, true]) {
+    const event = { type: "VOTE_RESULT", redVotes: red ? n : 0, blueVotes: red ? 0 : n } as const;
+    expect(() => transition(toVoting("red"), event, 9000)).toThrow(IllegalTransitionError);
+  }
+});
+
+it("端の補正を取り消すと元の投票・通常前進に戻り、延長の中央越えだけが自動で終わる", () => {
+  const moving = answer(transition(newTlMatch(120_000), { type: "START_MATCH" }, 0), "red", 0);
+  const correct = (position: number) => ({ type: "CORRECT_MARKER_POSITION", position } as const);
+  const edge = transition(moving, correct(100), 1000);
+  const resumed = transition(edge, correct(55), 5000);
+  expect(resumed.movement).toMatchObject({ status: "advancing", startTime: 5000, startPosition: 55 });
+  expect(resumed.timeLimitElapsedMs).toBe(1000);
+  const voting = transition(edge, { type: "NOMINATE" }, 2000);
+  expect(transition(voting, correct(90), 5000).progress.kind).toBe("regular");
+  const timed = { ...moving, config: { ...moving.config, matchTimeLimitMs: 9000 } };
+  const last = transition(timed, { type: "NOMINATE" }, 9000);
+  const overtime = transition(last, { type: "VOTE_RESULT", redVotes: 0, blueVotes: 1 }, 9000);
+  expect(transition(overtime, correct(50), 9001).phase).toBe("challenge_writing");
+  expect(transition(overtime, correct(49), 9001).winner).toBe("blue");
+});
+
+it("人数差があっても連続同票時は各チームの人数で走者を巡回する", () => {
+  let state = transition(createMatch(CONFIG, { name: "赤", members: ["赤1"] },
+    { name: "青", members: ["青1", "青2"] }, "お題"), { type: "START_MATCH" }, 0);
+  for (let round = 1; round <= 3; round++) {
+    const voting = transition(answer(state, "blue", round), { type: "NOMINATE" }, round);
+    state = transition(voting, { type: "CLOSE_VOTING" }, round);
+    expect(state.votingRoundId).toBe(round);
+    expect(state.teams.red.nextRunnerIndex).toBe(0);
+    expect(state.teams.blue.nextRunnerIndex).toBe(round % 2);
+    expect(state.currentAnswerer).toEqual({ red: null, blue: null });
+  }
 });

@@ -13,17 +13,18 @@ export interface CreateMatchRequest {
 
 export interface CreateMatchResponse {
   matchId: string;
+  mcToken: string;
 }
 
 /** サーバ→クライアント。stateは常にスナップショット全体。serverTimeはクライアントのクロックオフセット計算用。 */
 export type ServerMessage =
   | { type: "state"; state: MatchState; serverTime: number }
-  | { type: "error"; message: string }
+  | { type: "error"; message: string; code?: "forbidden" }
   /** AUDIENCE_VOTE_CASTを送った本人にのみ返す個別応答（ブロードキャストしない）。 */
   | { type: "vote_ack"; accepted: boolean; reason?: string };
 
 /** クライアント→サーバ。 */
-export type ClientMessage = { type: "event"; event: MatchEvent };
+export type ClientMessage = { type: "event"; mcToken?: string; event: MatchEvent };
 
 /** `GET /` のヘルスチェック応答。versionは版を返さない旧サーバーでは存在しない。 */
 export interface ServerInfoResponse {

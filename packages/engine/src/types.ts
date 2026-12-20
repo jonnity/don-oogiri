@@ -24,7 +24,7 @@ export interface MatchConfig {
   laneLength: number;
   /** 中央から端まで到達するのにかかる時間（ms）。前進速度はこれで一意に決まる。 */
   centerToEdgeMs: number;
-  /** 試合全体の制限時間（ms）。nullなら制限時間なし。デフォルト5分はUI側で設定する。 */
+  /** 試合全体の制限時間（ms）。nullなら制限時間なし。デフォルト3分はUI側で設定する。 */
   matchTimeLimitMs: number | null;
 }
 
@@ -48,9 +48,26 @@ export type Phase =
    * 次走者に交代し、initial_writingと同じ「両チーム同時執筆」の形でゼロから書き直す。
    * 開始位置は同数になった時点のマーカー位置（中央ではない）。 */
   | "tie_writing"
+  | "decision"
   | "finished";
 
+export type Boundary = "time" | "edge" | "both";
+export type Result = TeamId | "draw";
+export type Tally = { red: number; blue: number; source: "audience" | "manual" };
+
+export type Progress =
+  | { kind: "inactive" }
+  | { kind: "thinking"; thinkingSinceMs: number | null }
+  | { kind: "presenting"; team: TeamId; expired: boolean }
+  | { kind: "regular" }
+  | { kind: "lastChoose" }
+  | { kind: "lastAnswered"; team: TeamId }
+  | { kind: "last"; cause: Boundary }
+  | { kind: "overtime"; comebackTeam: TeamId }
+  | { kind: "decision"; cause: Boundary | "overtime"; tally: Tally; result: Result };
+
 export interface MatchState {
+  schemaVersion: 2;
   phase: Phase;
   config: MatchConfig;
   teams: Record<TeamId, TeamRoster>;
@@ -59,24 +76,26 @@ export interface MatchState {
   advancingTeam: TeamId | null;
   /** 現在執筆すべき（あるいは執筆中の）「阻止する側」。 */
   defendingTeam: TeamId | null;
-  /** initial_writing/tie_writingで最初に書き終えたチームが確定するまでのフラグ。両フェーズで共用する。 */
-  bothWritingFirstDone: boolean;
+  /** 初回・同票後の指名と発表、通常・最後・延長の進行を区別する。 */
+  progress: Progress;
+  /** MCの確定対象の世代。リセット・次試合でも巻き戻さない。 */
+  decisionId: number;
   winner: TeamId | null;
   /** 試合がどう終了したか（到達 or 制限時間切れ）。finishedでなければnull。 */
   matchEndReason: "arrival" | "time_limit" | null;
-  /** START_MATCHが呼ばれた時刻（制限時間の起点）。setup中はnull。 */
+  /** START_MATCHが呼ばれた時刻（開始記録）。setup中はnull。 */
   matchStartTime: number | null;
   /**
-   * 試合全体の制限時間のうち、これまでに消費済みの時間（ms）。marker が advancing だった
-   * 区間の実時間のみを積算する（idle/frozen中は消費しない＝回答中/投票中の時間稼ぎは
-   * 制限時間を圧迫しない）。advancing→非advancingに遷移するたび、その区間の経過時間を
-   * ここに畳み込む。現在advancing中の区間の消費分はこれに含まれない
+   * 試合全体の制限時間のうち、これまでに消費済みの時間（ms）。両者思考と通常前進の
+   * 実時間のみを積算する（発表中/投票中の時間稼ぎは制限時間を圧迫しない）。
+   * 計時を止めるたび、その区間の経過時間をここに畳み込む。
+   * 現在進行中の区間の消費分はこれに含まれない
    * （matchTimeLimitRemainingMsが呼び出し時点のnowから動的に加算する）。
    */
   timeLimitElapsedMs: number;
   /**
    * 「今の回答者」＝各チームの現在アクティブな回答（進んでる側の現チャンピオン回答、または
-   * 阻止する側の直近の挑戦回答）を書いたメンバー名。FIRST_DONE/NOMINATEで更新される。
+   * 阻止する側の直近の挑戦回答）を書いたメンバー名。COMPLETE_FIRST_ANSWER/NOMINATEで更新される。
    * まだ誰も書き終えていなければnull。
    */
   currentAnswerer: Record<TeamId, string | null>;
@@ -94,7 +113,9 @@ export interface MatchState {
 
 export type MatchEvent =
   | { type: "START_MATCH" }
-  | { type: "FIRST_DONE"; team: TeamId }
+  | { type: "NOMINATE_FIRST"; team: TeamId }
+  | { type: "COMPLETE_FIRST_ANSWER" }
+  | { type: "CONFIRM_MATCH_RESULT"; decisionId: number; result: Result }
   /**
    * 阻止する側の前進停止と投票開始を1アクションで行う。回答完了とnominateの間に
    * 挟むワンクッションは運用上不要と判断し、ANSWER_DONEと統合した（旧仕様は分離していた）。

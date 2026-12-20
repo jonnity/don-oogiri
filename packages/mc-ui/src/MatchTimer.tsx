@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { readTimerDisplay, type MatchState } from "@don-oogiri/engine";
+import { activeTimerStart, readTimerDisplay, type MatchState } from "@don-oogiri/engine";
 
 interface MatchTimerProps {
   state: MatchState;
@@ -17,26 +17,25 @@ function formatMs(ms: number): string {
 }
 
 /**
- * 試合全体の制限時間の残り表示。マーカーがadvancingだった実時間だけを消費するため
- * （回答中/投票中の時間稼ぎは圧迫しない）、カウントダウンするのはadvancing中だけで、
- * それ以外（未開始・回答中の執筆待ち・投票中）は残り時間を静的に表示する。
- * 消化しきった後もadvancingが続く場合（サドンデス：逆転するか阻止されるまで試合は続く。
- * エンジン側の判定ロジックはmaybeFinishByTimeLimit参照）は「延長中」を表示する。
+ * 試合全体の制限時間の残り表示。両者思考と通常前進の実時間だけを消費するため
+ * （発表中/投票中の時間稼ぎは圧迫しない）、計時の起点があるときだけ更新し、
+ * それ以外（未開始・発表中・投票中）は残り時間を静的に表示する。
+ * 消化後も逆転するか阻止されるまで試合は続く。最後の投票を経て
+ * エンジンが延長と判定したときだけ「延長中」を表示する。
  */
 export function MatchTimer({ state, clockOffset }: MatchTimerProps) {
-  const isAdvancing = state.movement.status === "advancing";
-  const [now, setNow] = useState(() => Date.now() + clockOffset);
+  const start = activeTimerStart(state);
+  const [, setTick] = useState(0);
 
   useEffect(() => {
-    if (!isAdvancing || state.phase === "finished") return undefined;
-    const tick = () => setNow(Date.now() + clockOffset);
-    tick();
+    if (start === null) return undefined;
+    const tick = () => setTick(previous => previous + 1);
     const id = setInterval(tick, TICK_INTERVAL_MS);
     return () => clearInterval(id);
-  }, [isAdvancing, clockOffset, state.phase]);
+  }, [start, clockOffset, state.phase]);
 
   // オフ（off）も残量不明（unknown）も欄を出さない。不明を NaN・0・満額で表示しない。
-  const display = readTimerDisplay(state, now);
+  const display = readTimerDisplay(state, Date.now() + clockOffset);
   if (display.kind !== "known") return null;
   const { remainingMs } = display;
 
@@ -45,7 +44,8 @@ export function MatchTimer({ state, clockOffset }: MatchTimerProps) {
     return <p className="match-timer match-timer--expired">{formatMs(0)}</p>;
   }
 
-  const isOvertime = remainingMs <= 0;
+  const isOvertime = state.progress?.kind === "overtime";
+  if (!isOvertime && remainingMs === 0) return <p className="match-timer match-timer--expired">0:00</p>;
   const isUrgent = !isOvertime && remainingMs <= URGENT_THRESHOLD_MS;
   const className = [
     "match-timer",

@@ -10,6 +10,9 @@ import { OpsPanel } from "./OpsPanel.js";
 import { openProjectionWindow } from "./projectionWindow.js";
 import {
   clearStoredMatchId,
+  mcKey,
+  readMcToken,
+  storeMcToken,
   resolveAudienceBaseUrl,
   resolveMatchId,
   resolveServerUrl,
@@ -31,10 +34,16 @@ export function App() {
   const [createError, setCreateError] = useState<string | null>(null);
   /** trueの間は既存セッション(matchId)を保持したまま次の試合のSetupFormを表示する。 */
   const [isSettingUpNewMatch, setIsSettingUpNewMatch] = useState(false);
-  const { state, clockOffset, status, lastError, sendEvent } = useMatchSocket(
+  const [created, setCreated] = useState<{ key: string; token: string } | null>(null);
+  const key = serverUrl && matchId ? mcKey(serverUrl, matchId) : null;
+  const stored = key && readMcToken(key);
+  const mcToken = created?.key === key ? created.token : stored;
+  const { state, clockOffset, status, lastError, sendEvent, denied } = useMatchSocket(
     serverUrl ?? "",
     serverUrl ? matchId : null,
+    mcToken,
   );
+  const canOperate = !denied && !!mcToken && state?.schemaVersion === 2 && status === "open";
   const showSetupForm = !matchId || isSettingUpNewMatch;
 
   function handleSaveSettings(newServerUrl: string, newAudienceBaseUrl: string) {
@@ -51,6 +60,9 @@ export function App() {
     setCreateError(null);
     try {
       const res = await createMatch(serverUrl, req);
+      const newKey = mcKey(serverUrl, res.matchId);
+      storeMcToken(newKey, res.mcToken);
+      setCreated({ key: newKey, token: res.mcToken });
       setMatchId(res.matchId);
       setStoredMatchId(res.matchId);
       // 試合作成のたびに毎回手動で開かせるのは運用上の手間なので、既定で自動的に開く
@@ -100,6 +112,9 @@ export function App() {
     ) {
       return;
     }
+    if (key) storeMcToken(key, null);
+    if (created) storeMcToken(created.key, null);
+    setCreated(null);
     clearStoredMatchId();
     setMatchId(null);
     setIsSettingUpNewMatch(false);
@@ -135,7 +150,7 @@ export function App() {
               接続: {status} / matchId: {matchId}
             </span>
             <div className="app-header__actions">
-              {!showSetupForm && (
+              {!showSetupForm && canOperate && (
                 <button onClick={handleStartNewMatch}>次の試合を作る</button>
               )}
               <button onClick={handleOpenProjection}>投影画面を開く</button>
@@ -150,7 +165,7 @@ export function App() {
       {showSetupForm && (
         <SetupForm
           onCreate={handleSetupSubmit}
-          isSubmitting={isCreating}
+          isSubmitting={isCreating || (!!matchId && !canOperate)}
           onCancel={matchId ? () => setIsSettingUpNewMatch(false) : undefined}
         />
       )}
@@ -158,6 +173,11 @@ export function App() {
 
       {matchId && (
         <>
+          {mcToken && !stored && <p className="error">操作権限を保存できません。再起動後は新しいセッションが必要です。</p>}
+          {state && (denied || !mcToken || state.schemaVersion !== 2) && (
+            <p className="error">閲覧専用です。旧試合または操作権限のない端末です。新規開始後にQRコードを配り直してください。</p>
+          )}
+          {status === "closed" && <p className="error">切断されました。再接続を待っています。</p>}
           {lastError && <p className="error">サーバーエラー: {lastError}</p>}
           <AudienceLink matchId={matchId} audienceBaseUrl={audienceBaseUrl} />
           {!showSetupForm &&
@@ -166,10 +186,10 @@ export function App() {
                 <div className="app-layout__main">
                   <MarkerBar state={state} clockOffset={clockOffset} />
                   <MatchTimer state={state} clockOffset={clockOffset} />
-                  <MatchControls state={state} onSend={sendEvent} />
+                  <MatchControls state={state} onSend={sendEvent} enabled={canOperate} error={lastError} />
                 </div>
                 <div className="app-layout__side">
-                  <OpsPanel state={state} onSend={sendEvent} />
+                  {canOperate && <OpsPanel state={state} onSend={sendEvent} />}
                 </div>
               </div>
             ) : (

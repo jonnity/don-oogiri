@@ -10,7 +10,8 @@ test('観客の投票が3画面に連動し、青に反転する', async ({ demo
   await demo.hold(1200);
   await demo.startMatch();
   await demo.hold(1200);
-  await demo.firstDone('red');
+  await demo.nominateFirst('red');
+  await demo.completeFirstAnswer();
   await demo.hold(1200);
   await demo.nominate();
   await demo.hold(1200);

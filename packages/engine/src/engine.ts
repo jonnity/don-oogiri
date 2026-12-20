@@ -1,5 +1,9 @@
 import {
   IllegalTransitionError,
+  type Boundary,
+  type Progress,
+  type Result,
+  type Tally,
   type CreateTeamInput,
   type MatchConfig,
   type MatchEvent,
@@ -40,22 +44,30 @@ export function createMatch(
   blue: CreateTeamInput,
   topic: string,
 ): MatchState {
-  if (config.laneLength <= 0 || config.centerToEdgeMs <= 0) {
+  if (!config || !Number.isFinite(config.laneLength) || !Number.isFinite(config.centerToEdgeMs) ||
+      config.laneLength <= 0 || config.centerToEdgeMs <= 0 || typeof topic !== "string") {
     throw new IllegalTransitionError(
       "laneLength and centerToEdgeMs must be positive",
     );
   }
   validateLimit(config.matchTimeLimitMs);
   for (const team of [red, blue]) {
-    if (team.members.length < MIN_TEAM_SIZE || team.members.length > MAX_TEAM_SIZE) {
+    if (!team || typeof team.name !== "string" || !Array.isArray(team.members) ||
+        team.members.some(name => typeof name !== "string") ||
+        team.members.length < MIN_TEAM_SIZE || team.members.length > MAX_TEAM_SIZE) {
       throw new IllegalTransitionError(
-        `team members must be between ${MIN_TEAM_SIZE} and ${MAX_TEAM_SIZE}, got ${team.members.length}`,
+        `team members must be between ${MIN_TEAM_SIZE} and ${MAX_TEAM_SIZE}, got ${team?.members?.length}`,
       );
     }
   }
   return {
+    schemaVersion: 2,
+    decisionId: 0,
     phase: "setup",
-    config,
+    config: {
+      laneLength: config.laneLength, centerToEdgeMs: config.centerToEdgeMs,
+      matchTimeLimitMs: config.matchTimeLimitMs,
+    },
     teams: {
       red: { name: red.name, members: red.members, nextRunnerIndex: 0 },
       blue: { name: blue.name, members: blue.members, nextRunnerIndex: 0 },
@@ -63,7 +75,7 @@ export function createMatch(
     movement: { status: "idle" },
     advancingTeam: null,
     defendingTeam: null,
-    bothWritingFirstDone: false,
+    progress: { kind: "inactive" },
     winner: null,
     matchEndReason: null,
     matchStartTime: null,
@@ -79,6 +91,11 @@ export function createMatch(
 
 /** マーカーの現在位置を計算する（クライアント側の補間描画と同じロジック）。 */
 export function getMarkerPosition(state: MatchState, now: number): number {
+  const boundary = nextBoundary(state);
+  return positionAt(state, boundary ? Math.min(now, boundary.atMs) : now);
+}
+
+function positionAt(state: MatchState, now: number): number {
   const { movement, config } = state;
   if (movement.status === "idle") {
     return config.laneLength / 2;
@@ -89,6 +106,7 @@ export function getMarkerPosition(state: MatchState, now: number): number {
   const speed = advanceSpeed(config, state.speedMultiplier);
   const elapsed = Math.max(0, now - movement.startTime);
   const raw = movement.startPosition + movement.direction * speed * elapsed;
+  requireValid(Number.isFinite(raw), "invalid marker position");
   return clamp(raw, 0, config.laneLength);
 }
 
@@ -109,36 +127,85 @@ export function nextArrivalTime(state: MatchState): number | null {
   return movement.startTime + timeToArrive;
 }
 
-/** advancing中のマーカーが現在時刻nowまでに端へ到達していれば即finishedにする。 */
-export function checkArrival(state: MatchState, now: number): MatchState {
-  if (state.phase === "finished") return state;
-  if (state.movement.status !== "advancing") return state;
-  const position = getMarkerPosition(state, now);
-  if (position <= 0 || position >= state.config.laneLength) {
-    return {
-      ...state,
-      phase: "finished",
-      winner: state.advancingTeam,
-      matchEndReason: "arrival",
-      movement: { status: "frozen", position },
-    };
-  }
-  return state;
+function requireValid(valid: boolean, message: string): asserts valid {
+  if (!valid) throw new IllegalTransitionError(message);
 }
 
-type TimerSource = Pick<MatchState, "phase" | "movement"> & {
-  config: { matchTimeLimitMs?: unknown };
-  timeLimitElapsedMs?: unknown;
-};
+function isTeam(value: unknown): value is TeamId {
+  return value === "red" || value === "blue";
+}
+
+/** 版と進行情報が共に無い旧試合だけを閲覧専用として扱う。 */
+export function isLegacyMatch(state: MatchState): boolean {
+  return !("schemaVersion" in state) && !("progress" in state) && !("decisionId" in state);
+}
+
+export function activeTimerStart(state: MatchState): number | null {
+  if (state.config.matchTimeLimitMs === null) return null;
+  if (state.progress?.kind === "thinking") {
+    requireValid(Number.isFinite(state.progress.thinkingSinceMs), "invalid thinking timer");
+    return state.progress.thinkingSinceMs;
+  }
+  if (state.movement.status === "advancing" && (isLegacyMatch(state) || state.progress?.kind === "regular")) {
+    return state.movement.startTime;
+  }
+  return null;
+}
+
+type Wake = { atMs: number; kind: Boundary | "cross" };
+
+/** 丸め誤差で到達が1msずれる場合も、描画と同じ位置式で最初の整数msを選ぶ。 */
+function firstReached(candidate: number, reached: (ms: number) => boolean): number {
+  let at = Math.ceil(candidate);
+  requireValid(Number.isSafeInteger(at), "invalid alarm time");
+  if (reached(at) && !reached(at - 1)) return at;
+  // 極端に遅い速度でも1msずつ探索しない。
+  let low = -Number.MAX_SAFE_INTEGER;
+  let high = Number.MAX_SAFE_INTEGER;
+  requireValid(reached(high), "unreachable boundary");
+  while (high - low > 1) {
+    at = low + Math.floor((high - low) / 2);
+    if (reached(at)) high = at;
+    else low = at;
+  }
+  return high;
+}
+
+export function nextBoundary(state: MatchState): Wake | null {
+  if (isLegacyMatch(state)) return null;
+  const { movement, config, progress, timeLimitElapsedMs } = state;
+  const start = activeTimerStart(state);
+  let time: number | null = null;
+  if (start !== null && config.matchTimeLimitMs !== null && timeLimitElapsedMs !== undefined) {
+    const limit = config.matchTimeLimitMs;
+    time = firstReached(start + (limit - timeLimitElapsedMs), ms => timeLimitElapsedMs + (ms - start) >= limit);
+  }
+  if (movement.status !== "advancing") return time === null ? null : { atMs: time, kind: "time" };
+  const { direction, startPosition, startTime } = movement;
+  const speed = advanceSpeed(config, state.speedMultiplier);
+  requireValid(Number.isFinite(speed) && speed > 0, "invalid speed");
+  const center = config.laneLength / 2;
+  if (progress.kind === "overtime") {
+    const distance = direction * (center - startPosition);
+    const cross = startTime + Math.floor(distance / speed) + 1;
+    const atMs = firstReached(cross, ms => ms >= startTime && direction * (positionAt(state, ms) - center) > 0);
+    return { atMs, kind: "cross" };
+  }
+  const edge = direction === 1 ? config.laneLength : 0;
+  const arrival = firstReached(nextArrivalTime(state)!, ms => ms >= startTime && positionAt(state, ms) === edge);
+  if (time !== null && time < arrival) return { atMs: time, kind: "time" };
+  return { atMs: arrival, kind: time === arrival ? "both" : "edge" };
+}
 
 /** 旧配信で累積がなくても、まだ一度も前進していない開始状態だけは消費量が確定する。 */
-export function readTimerBudget(state: TimerSource, now: number) {
+export function readTimerBudget(state: MatchState, now: number) {
   const { movement, phase } = state;
+  requireValid(Number.isFinite(now), "invalid time");
   const limit = state.config.matchTimeLimitMs;
   validateLimit(limit);
   let elapsed = state.timeLimitElapsedMs;
   if (
-    elapsed === undefined &&
+    elapsed === undefined && isLegacyMatch(state) &&
     movement.status === "idle" &&
     (phase === "setup" || phase === "initial_writing")
   ) {
@@ -149,16 +216,20 @@ export function readTimerBudget(state: TimerSource, now: number) {
   }
 
   let consumedMs = elapsed;
-  if (movement.status === "advancing") {
-    if (!Number.isFinite(now) || !Number.isFinite(movement.startTime)) {
+  const start = activeTimerStart(state);
+  if (start !== null) {
+    if (!Number.isFinite(start)) {
       throw new IllegalTransitionError("invalid advancing time");
     }
-    const segment = now - movement.startTime;
+    const segment = now - start;
     consumedMs += Math.max(0, segment);
     if (!Number.isFinite(segment) || !Number.isFinite(consumedMs)) {
       throw new IllegalTransitionError("invalid elapsed time");
     }
-  } else if (movement.status !== "idle" && movement.status !== "frozen") {
+    const boundary = nextBoundary(state);
+    if (boundary && now >= boundary.atMs) consumedMs = elapsed + (boundary.atMs - start);
+    if (limit !== null) consumedMs = Math.min(limit, consumedMs);
+  } else if (movement.status !== "idle" && movement.status !== "frozen" && movement.status !== "advancing") {
     throw new IllegalTransitionError("invalid movement status");
   }
   return { matchTimeLimitMs: limit, timeLimitElapsedMs: elapsed, consumedMs };
@@ -178,17 +249,17 @@ export type TimerDisplay =
  * クライアント表示用。壊れた値（非有限・負・型違い）は従来どおり例外で拒否するが、
  * 「値が無い」場合は拒否せず次のとおり扱う。
  * - 制限なし（limit === null）: elapsed を検査せず off。
- * - elapsed 欠落かつ開始前（setup / initial_writing の idle）: 0 と確定。
- * - elapsed 欠落かつ前進開始後: 累積が不明のため unknown。
+ * - 旧形式の elapsed 欠落かつ開始前（setup / initial_writing の idle）: 0 と確定。
+ * - それ以外の elapsed 欠落: 累積が不明のため unknown。
  */
-export function readTimerDisplay(state: TimerSource, now: number): TimerDisplay {
+export function readTimerDisplay(state: MatchState, now: number): TimerDisplay {
   const limit = state.config.matchTimeLimitMs;
   validateLimit(limit);
   if (limit === null) return { kind: "off" };
   if (
     state.timeLimitElapsedMs === undefined &&
     !(
-      state.movement.status === "idle" &&
+      isLegacyMatch(state) && state.movement.status === "idle" &&
       (state.phase === "setup" || state.phase === "initial_writing")
     )
   ) {
@@ -199,9 +270,9 @@ export function readTimerDisplay(state: TimerSource, now: number): TimerDisplay 
 }
 
 /**
- * 試合全体の制限時間の残り(ms)。制限時間なしならnull。marker が advancing だった実時間のみを
- * 消費するため（回答中/投票中の時間稼ぎは圧迫しない）、advancing中はnowにつれて減っていき、
- * それ以外（idle/frozen、あるいは未開始）は静的な値を返す。0未満にはならない。
+ * 試合全体の制限時間の残り(ms)。制限時間なしならnull。両者思考と通常前進の実時間を
+ * 消費するため（発表中/投票中の時間稼ぎは圧迫しない）、計時中はnowにつれて減っていき、
+ * それ以外は静的な値を返す。0未満にはならない。
  */
 export function matchTimeLimitRemainingMs(state: MatchState, now: number): number | null {
   const { matchTimeLimitMs: limit, consumedMs } = readTimerBudget(state, now);
@@ -210,75 +281,89 @@ export function matchTimeLimitRemainingMs(state: MatchState, now: number): numbe
 }
 
 /**
- * advancingから非advancingへ遷移する（＝進行が止まる）直前に呼び、その区間の経過時間を
- * timeLimitElapsedMsへ畳み込む。advancing中でなければ何もしない。呼び出し側は、
- * startTimeを書き換える（rebaseする）場合も含め、advancingの「区間」が終わる/切り替わる
+ * 思考または通常前進から遷移する（＝進行が止まる）直前に呼び、その区間の経過時間を
+ * timeLimitElapsedMsへ畳み込む。計時中でなければ何もしない。呼び出し側は、
+ * startTimeを書き換える（rebaseする）場合も含め、計時の「区間」が終わる/切り替わる
  * すべての箇所でこれを通すこと。通さないと、rebase前の区間の消費分が silently 消える
  * （＝制限時間が水増しされる）。
  */
-function foldAdvancingTime(state: MatchState, now: number): number {
+function foldElapsedTime(state: MatchState, now: number): number {
   return readTimerBudget(state, now).consumedMs;
 }
 
 /**
- * 到達判定のみを行うエントリポイント。「前進中いつでも、マーカーが相手陣地の端に到達した
- * 瞬間に確定（投票を待たない）」を、遅延実行（DOアラームの遅延等）があっても正しく
- * 再現するために使う。制限時間の満了判定はここでは行わない
- * （VOTE_RESULT解決後にmaybeFinishByTimeLimitで行う。理由はその関数のコメントを参照）。
+ * 端到達・時間満了・延長中の中央越えを、遅延実行（DOアラームの遅延等）が
+ * あっても本来の到達時刻で再現する。前進中の端到達はラスト1答を残し、
+ * 延長の中央越えだけ即finishedにする。投票の解決はMCの操作を待つ。
  */
 export function checkTimers(state: MatchState, now: number): MatchState {
-  return checkArrival(state, now);
+  const boundary = nextBoundary(state);
+  if (!boundary || now < boundary.atMs) return state;
+  const { atMs, kind } = boundary;
+  const position = positionAt(state, atMs);
+  if (kind === "cross") return finish(state, state.advancingTeam!, "time_limit", position);
+  const timeLimitElapsedMs = foldElapsedTime(state, atMs);
+  if (state.progress.kind === "thinking") {
+    return { ...state, timeLimitElapsedMs, progress: { kind: "lastChoose" } };
+  }
+  return {
+    ...state, timeLimitElapsedMs, movement: { status: "frozen", position },
+    progress: { kind: "last", cause: kind },
+  };
 }
 
 /**
- * サーバがアラームを仕込むべき次の時刻（マーカーの到達予定時刻）。advancing中でない、
- * またはfinished後はnull。制限時間の満了はアラーム駆動では判定しない
- * （maybeFinishByTimeLimit参照）ため、ここでは考慮しない。
+ * サーバがアラームを仕込むべき次の時刻。停止中でも両者思考なら時間満了を予約する。
+ * 発表中・投票中・確定待ち・finished後はnull。
  */
 export function nextWakeTime(state: MatchState): number | null {
-  if (state.phase === "finished") return null;
-  return nextArrivalTime(state);
+  return nextBoundary(state)?.atMs ?? null;
+}
+
+export function allowedResults(state: MatchState): Result[] {
+  if (state.progress?.kind === "lastAnswered") return ["red", "blue", "draw"];
+  if (state.progress?.kind === "decision") return [state.progress.result];
+  return [];
+}
+
+function finish(state: MatchState, result: Result, reason: "arrival" | "time_limit", position: number): MatchState {
+  return {
+    ...state, phase: "finished", progress: { kind: "inactive" },
+    advancingTeam: null, defendingTeam: null,
+    winner: result === "draw" ? null : result, matchEndReason: reason,
+    movement: { status: "frozen", position },
+  };
+}
+
+export function laneLeader(state: MatchState): TeamId | null {
+  const position = state.movement.status === "frozen" ? state.movement.position : state.config.laneLength / 2;
+  if (position === state.config.laneLength / 2) return null;
+  return position > state.config.laneLength / 2 ? "red" : "blue";
 }
 
 /**
- * VOTE_RESULT解決後の状態に対して、制限時間の消化状況を見て試合を終了させるかどうかを判定する。
- * 「回答中/投票中は時間を消費しない」設計にした結果、制限時間の満了はもはや壁時計上の
- * 一瞬のイベントではなく「advancingの累積消費時間がしきい値を超えたかどうか」という
- * 連続的な状態になった。これを厳密に「満了した瞬間」に検出しようとすると、advancing中に
- * 継続的なアラーム監視が必要になり複雑になる。代わりに、判定はVOTE_RESULT解決という
- * 離散的なチェックポイントでのみ行う：
- *   - 消化済みなら（残り<=0）、その時点のレーン占有量で「今のadvancingTeamが実際に優勢か」を見る
- *     - 優勢が確定している（占有量の優勢側 === advancingTeam、またはadvancingTeamがいない
- *       ＝tie_writing直後で誰も押していない）なら、今ここで確定させる
- *     - まだ逆転の途上（advancingTeamが劣勢側から押し返している最中）なら確定させず、
- *       次の回（阻止する側の次の指名→投票）まで継続する。これが「ラスト1答を許し、
- *       逆転するか阻止する側が同票以上で止めるまで続く」の実装：阻止する側のNOMINATEは
- *       消化状況に関わらず常に受理され（この関数はNOMINATE自体には一切関与しない）、
- *       その投票が解決した時点で改めてここに来る
- * 到達（checkArrival）は本関数と無関係に常に即座に勝敗を確定させる（spec通り、制限時間を待たない）。
+ * VOTE_RESULT解決時、時間満了・端到達後の票から続行と決着を分ける。
+ * 発表中/投票中は時間を消費しない。従来は前進の累積消費時間を投票解決時だけ
+ * 検査していたが、両者思考でも時間が進むため満了した瞬間をアラームで検出する。
+ * 到達や消化だけでは確定させず、阻止側のNOMINATEでラスト1答を許す。
+ * 投票が解決した時点で次のように判定する。
+ *   - 占有量の優勢側が得票でも勝つか同票なら逆転阻止。中央なら得票で決める。
+ *   - まだ逆転の途上（劣勢側から押し返している最中）なら確定させず、
+ *     次の回（阻止する側の次の指名→投票）まで継続する。
+ *     制限時間消化後は逆転するか阻止する側が同票以上で止めるまで続く。
+ *   - 端だけなら押し返しは通常時間に戻す。到達を即勝利にはしない。
  */
-function maybeFinishByTimeLimit(state: MatchState, now: number): MatchState {
-  if (state.phase === "finished") return state;
-  const remaining = matchTimeLimitRemainingMs(state, now);
-  if (remaining === null || remaining > 0) return state;
-
-  const position = getMarkerPosition(state, now);
-  const center = state.config.laneLength / 2;
-  const leader: TeamId | null = position > center ? "red" : position < center ? "blue" : null;
-
-  if (state.movement.status === "advancing" && leader !== null && leader !== state.advancingTeam) {
+function resolveLastVote(state: MatchState, tally: Tally, winner: TeamId | null): Progress {
+  const { progress } = state;
+  requireValid(progress.kind === "last" || progress.kind === "overtime", "invalid last vote");
+  const cause = progress.kind === "last" ? progress.cause : "overtime";
+  const leader = laneLeader(state);
+  if (winner && leader && winner !== leader) {
     // まだ逆転の途上：確定させず、次の指名・投票で改めて判定する
-    return state;
+    if (cause === "edge") return { kind: "regular" };
+    return { kind: "overtime", comebackTeam: winner };
   }
-
-  const winner = leader ?? state.advancingTeam;
-  return {
-    ...state,
-    phase: "finished",
-    winner,
-    matchEndReason: "time_limit",
-    movement: state.movement.status === "advancing" ? { status: "frozen", position } : state.movement,
-  };
+  return { kind: "decision", cause, tally, result: leader ?? winner ?? "draw" };
 }
 
 function startAdvancing(
@@ -298,7 +383,7 @@ function startAdvancing(
       direction: directionFor(advancingTeam),
     },
   };
-  return checkArrival(next, now);
+  return checkTimers(next, now);
 }
 
 function applyStartMatch(state: MatchState, now: number): MatchState {
@@ -307,38 +392,40 @@ function applyStartMatch(state: MatchState, now: number): MatchState {
       `START_MATCH is only valid in 'setup', got '${state.phase}'`,
     );
   }
-  return { ...state, phase: "initial_writing", matchStartTime: now };
+  return { ...state, phase: "initial_writing", matchStartTime: now, progress: thinking(state, now) };
 }
 
-function applyFirstDone(
-  state: MatchState,
-  team: TeamId,
-  now: number,
-): MatchState {
-  const inBothWritingPhase =
-    state.phase === "initial_writing" || state.phase === "tie_writing";
-  if (!inBothWritingPhase) {
-    throw new IllegalTransitionError(
-      `FIRST_DONE is only valid in 'initial_writing'/'tie_writing', got '${state.phase}'`,
-    );
-  }
-  if (state.bothWritingFirstDone) {
-    throw new IllegalTransitionError(
-      "FIRST_DONE was already recorded for this writing round",
-    );
-  }
+function thinking(state: MatchState, now: number): Progress {
+  return { kind: "thinking", thinkingSinceMs: state.config.matchTimeLimitMs === null ? null : now };
+}
+
+function nominateFirst(state: MatchState, team: TeamId, now: number): MatchState {
+  const { kind } = state.progress;
+  requireValid(isTeam(team) && (kind === "thinking" || kind === "lastChoose"), "invalid first nomination");
+  return {
+    ...state, timeLimitElapsedMs: foldElapsedTime(state, now),
+    progress: { kind: "presenting", team, expired: kind === "lastChoose" },
+  };
+}
+
+function completeFirstAnswer(state: MatchState, now: number): MatchState {
+  requireValid(state.progress.kind === "presenting", "no presentation");
+  const { team, expired } = state.progress;
   // startPositionはgetMarkerPositionで決まる: 試合開始直後(idle)なら中央、
   // tie_writing(frozen)なら同数になった時点のマーカー位置から書き直しが始まる。
   const startPosition = getMarkerPosition(state, now);
-  const withFlag: MatchState = {
+  const answered: MatchState = {
     ...state,
-    bothWritingFirstDone: true,
+    progress: { kind: "regular" },
     currentAnswerer: {
       ...state.currentAnswerer,
       [team]: currentRunnerName(state.teams[team]),
     },
   };
-  return startAdvancing(withFlag, team, startPosition, now);
+  if (expired) {
+    return { ...answered, progress: { kind: "lastAnswered", team }, decisionId: state.decisionId + 1 };
+  }
+  return startAdvancing(answered, team, startPosition, now);
 }
 
 /**
@@ -347,31 +434,26 @@ function applyFirstDone(
  * 旧NOMINATE(前進停止のみ)と旧ANSWER_DONE(投票開始)を1つのイベントに統合した。
  */
 function applyNominate(state: MatchState, now: number): MatchState {
-  const inWritingPhase =
-    state.phase === "initial_writing" ||
-    state.phase === "tie_writing" ||
-    state.phase === "challenge_writing";
-  if (!inWritingPhase || state.movement.status !== "advancing") {
-    throw new IllegalTransitionError(
-      `NOMINATE requires an advancing marker in initial_writing/tie_writing/challenge_writing, got phase='${state.phase}' movement='${state.movement.status}'`,
-    );
-  }
+  const { progress } = state;
+  const solo = progress.kind === "lastAnswered";
+  const advancing = solo ? progress.team : state.advancingTeam;
+  requireValid(state.phase !== "voting" && advancing !== null, "NOMINATE requires a first answer");
   const position = getMarkerPosition(state, now);
-  // NOMINATE可能な時点(movement.status==="advancing")ではstartAdvancing済みのため、
-  // defendingTeamは常にセットされている。
-  const writer = state.defendingTeam;
+  // 前進中はstartAdvancing済みのためdefendingTeamは常にセットされている。
+  // 最後の1人だけ発表済みのときは、この指名で初めて両役を決める。
+  const writer = otherTeam(advancing);
   // 制限時間の消化状況に関わらずNOMINATEは常に受理する（ラスト1答を許す）。
   // ここでadvancingが終わるため、この区間の消費分を畳み込んでおく。
   return {
     ...state,
     phase: "voting",
+    advancingTeam: advancing, defendingTeam: writer,
+    progress: solo ? { kind: "last", cause: "time" } : state.progress,
     movement: { status: "frozen", position },
-    timeLimitElapsedMs: foldAdvancingTime(state, now),
+    timeLimitElapsedMs: foldElapsedTime(state, now),
     audienceVotes: { red: 0, blue: 0 },
     votingRoundId: state.votingRoundId + 1,
-    currentAnswerer: writer
-      ? { ...state.currentAnswerer, [writer]: currentRunnerName(state.teams[writer]) }
-      : state.currentAnswerer,
+    currentAnswerer: { ...state.currentAnswerer, [writer]: currentRunnerName(state.teams[writer]) },
   };
 }
 
@@ -389,6 +471,7 @@ function applyAudienceVoteCast(
       `AUDIENCE_VOTE_CAST is only valid in 'voting', got '${state.phase}'`,
     );
   }
+  requireValid(isTeam(team) && (previousTeam === undefined || isTeam(previousTeam)), "invalid vote");
   if (previousTeam === team) return state;
   const withoutPrevious = previousTeam
     ? {
@@ -415,7 +498,7 @@ function applyCloseVoting(state: MatchState, now: number): MatchState {
     state,
     state.audienceVotes.red,
     state.audienceVotes.blue,
-    now,
+    now, "audience",
   );
 }
 
@@ -436,13 +519,14 @@ function applyVoteResult(
   redVotes: number,
   blueVotes: number,
   now: number,
+  source: Tally["source"] = "manual",
 ): MatchState {
   if (state.phase !== "voting") {
     throw new IllegalTransitionError(
       `VOTE_RESULT is only valid in 'voting', got '${state.phase}'`,
     );
   }
-  if (redVotes < 0 || blueVotes < 0) {
+  if (!validCount(redVotes) || !validCount(blueVotes)) {
     throw new IllegalTransitionError("vote counts must be non-negative");
   }
   const advancingTeam = state.advancingTeam;
@@ -452,20 +536,25 @@ function applyVoteResult(
       "VOTE_RESULT requires advancingTeam and defendingTeam to be set",
     );
   }
-  const advancingVotes = advancingTeam === "red" ? redVotes : blueVotes;
-  const defendingVotes = defendingTeam === "red" ? redVotes : blueVotes;
-  // 同数票は進んでる側の勝ち（阻止する側は上回る必要がある）
-  const defendingWins = defendingVotes > advancingVotes;
-  const isTie = advancingVotes === defendingVotes;
-  const frozenPosition =
-    state.movement.status === "frozen"
-      ? state.movement.position
-      : getMarkerPosition(state, now);
+  const frozenPosition = getMarkerPosition(state, now);
+  // 通常以外の同数票は占有量で判定（阻止する側が上回る必要があるのは得票勝ちの場合）。
+  let winner: TeamId | null = null;
+  if (redVotes !== blueVotes) winner = redVotes > blueVotes ? "red" : "blue";
+  let progress: Progress = { kind: "regular" };
+  if (state.progress.kind !== "regular") {
+    progress = resolveLastVote(state, { red: redVotes, blue: blueVotes, source }, winner);
+    if (progress.kind === "decision") {
+      return {
+        ...state, phase: "decision", progress, decisionId: state.decisionId + 1,
+        advancingTeam: null, defendingTeam: null,
+      };
+    }
+  }
 
-  if (isTie) {
+  if (!winner) {
     // 同数票 = 防衛成功（反転はしない）。ただし同じ顔合わせが続かないよう両チームとも
     // 次走者に交代し、initial_writingと同じ「両チーム同時執筆」の形でゼロから書き直す。
-    // マーカーは同数になった時点の位置のまま(frozen)で止まっており、次のFIRST_DONEで
+    // マーカーは同数になった時点の位置のまま(frozen)で止まっており、次の先答側の回答完了で
     // その位置から改めて前進が始まる。
     const withBothRotated = incrementRunner(
       incrementRunner(state, defendingTeam),
@@ -476,38 +565,23 @@ function applyVoteResult(
       phase: "tie_writing",
       advancingTeam: null,
       defendingTeam: null,
-      bothWritingFirstDone: false,
+      progress: thinking(state, now),
+      currentAnswerer: { red: null, blue: null },
       movement: { status: "frozen", position: frozenPosition },
     };
-    // 押している側がいない(=誰も優劣を争っていない)ので、制限時間消化済みなら逆転の余地なく即確定する。
-    return maybeFinishByTimeLimit(tieResult, now);
+    // 押している側がいないので両者の思考から再開。時間消化済みの同票は上で確認待ちにする。
+    return tieResult;
   }
 
-  if (!defendingWins) {
-    // 進んでる側の勝ち: そのままchallenge_writing継続。負けた阻止側の次走者が執筆。
-    const withNextRunner = incrementRunner(state, defendingTeam);
-    const resumed = startAdvancing(
-      withNextRunner,
-      advancingTeam,
-      frozenPosition,
-      now,
-    );
-    return maybeFinishByTimeLimit({ ...resumed, phase: "challenge_writing" }, now);
-  }
-
+  // 進んでる側の勝ち: そのままchallenge_writing継続。負けた阻止側の次走者が執筆。
   // 阻止する側の勝ち（反転）: この位置から反転。負けた側(旧advancing)の次走者が新defenderとして執筆。
-  const withNextRunner = incrementRunner(state, advancingTeam);
-  const reversed = startAdvancing(
-    withNextRunner,
-    defendingTeam,
-    frozenPosition,
-    now,
-  );
-  return maybeFinishByTimeLimit({ ...reversed, phase: "challenge_writing" }, now);
+  const next = incrementRunner(state, otherTeam(winner));
+  return startAdvancing({ ...next, phase: "challenge_writing", progress }, winner, frozenPosition, now);
 }
 
 /** お題の訂正（誤字修正など）。spec通り「1試合1お題固定」なのでゲーム進行上の変更ではなく、あくまで表記の訂正用途。 */
 function applySetTopic(state: MatchState, topic: string): MatchState {
+  requireValid(typeof topic === "string", "invalid topic");
   const trimmed = topic.trim();
   if (!trimmed) {
     throw new IllegalTransitionError("topic must not be empty");
@@ -517,6 +591,7 @@ function applySetTopic(state: MatchState, topic: string): MatchState {
 
 /** 投影画面のQRコード表示切り替え。常時表示ではなくMCが必要なタイミングだけ表示する運用のための操作。 */
 function applySetQrVisible(state: MatchState, visible: boolean): MatchState {
+  requireValid(typeof visible === "boolean", "invalid visibility");
   return { ...state, qrVisible: visible };
 }
 
@@ -543,7 +618,7 @@ function applySetSpeedMultiplier(
   const rebased: MatchState = {
     ...state,
     speedMultiplier: multiplier,
-    timeLimitElapsedMs: foldAdvancingTime(state, now),
+    timeLimitElapsedMs: foldElapsedTime(state, now),
     movement: {
       status: "advancing",
       startPosition: currentPosition,
@@ -551,41 +626,47 @@ function applySetSpeedMultiplier(
       direction: state.movement.direction,
     },
   };
-  return checkArrival(rebased, now);
+  return checkTimers(rebased, now);
 }
 
 /**
  * マーカー位置の手動補正（トラブルリカバリ）。誤操作/回線トラブル等で位置がずれた場合に使う。
  * idle中は位置が常に中央固定でありそもそも補正の余地がないため対象外。
- * advancing中の補正で端(0/laneLength)を指定した場合はcheckArrivalによりその場で試合が確定する
- * （＝MCが「もう到達したとみなす」ための明示的なショートカットとして機能する。意図的な仕様）。
+ * advancing中の補正で進行先の端(0/laneLength)を指定するとラスト1答になる。
+ * MCが「もう到達したとみなす」ための操作で、勝者は直接指定しない。
  */
+export function canCorrectMarker(state: MatchState): boolean {
+  return state.movement.status !== "idle" &&
+    ["initial_writing", "tie_writing", "challenge_writing", "voting"].includes(state.phase);
+}
+
 function applyCorrectMarkerPosition(
   state: MatchState,
   position: number,
   now: number,
 ): MatchState {
-  const correctablePhase =
-    state.phase === "initial_writing" ||
-    state.phase === "tie_writing" ||
-    state.phase === "challenge_writing" ||
-    state.phase === "voting";
-  if (!correctablePhase || state.movement.status === "idle") {
-    throw new IllegalTransitionError(
-      `CORRECT_MARKER_POSITION requires an active marker (advancing/frozen) in initial_writing/tie_writing/challenge_writing/voting, got phase='${state.phase}' movement='${state.movement.status}'`,
-    );
-  }
+  requireValid(canCorrectMarker(state) && state.movement.status !== "idle", "marker cannot be corrected");
   if (!Number.isFinite(position)) {
     throw new IllegalTransitionError("position must be a finite number");
   }
   const clamped = clamp(position, 0, state.config.laneLength);
   if (state.movement.status === "frozen") {
-    return { ...state, movement: { status: "frozen", position: clamped } };
+    const corrected: MatchState = { ...state, movement: { status: "frozen", position: clamped } };
+    const atEdge = clamped === 0 || clamped === state.config.laneLength;
+    if (state.progress.kind === "regular" && atEdge) {
+      return { ...corrected, progress: { kind: "last", cause: "edge" } };
+    }
+    if (state.progress.kind === "last" && state.progress.cause === "edge" && !atEdge) {
+      const regular: MatchState = { ...corrected, progress: { kind: "regular" } };
+      if (state.phase === "voting") return regular;
+      return startAdvancing(regular, state.advancingTeam!, clamped, now);
+    }
+    return corrected;
   }
   // startTimeをnowへrebaseする前に、この区間の消費分を畳み込んでおく（理由はSET_SPEED_MULTIPLIER側と同様）。
   const rebased: MatchState = {
     ...state,
-    timeLimitElapsedMs: foldAdvancingTime(state, now),
+    timeLimitElapsedMs: foldElapsedTime(state, now),
     movement: {
       status: "advancing",
       startPosition: clamped,
@@ -593,7 +674,7 @@ function applyCorrectMarkerPosition(
       direction: state.movement.direction,
     },
   };
-  return checkArrival(rebased, now);
+  return checkTimers(rebased, now);
 }
 
 /**
@@ -613,7 +694,7 @@ function applyResetMatch(state: MatchState): MatchState {
     movement: { status: "idle" },
     advancingTeam: null,
     defendingTeam: null,
-    bothWritingFirstDone: false,
+    progress: { kind: "inactive" },
     winner: null,
     matchEndReason: null,
     matchStartTime: null,
@@ -634,7 +715,7 @@ function applyNewMatch(
   event: { config: MatchConfig; red: CreateTeamInput; blue: CreateTeamInput; topic: string },
 ): MatchState {
   const fresh = createMatch(event.config, event.red, event.blue, event.topic);
-  return { ...fresh, votingRoundId: state.votingRoundId };
+  return { ...fresh, votingRoundId: state.votingRoundId, decisionId: state.decisionId };
 }
 
 /** 状態機械の唯一のエントリポイント。不正な遷移は IllegalTransitionError を投げる。 */
@@ -643,18 +724,32 @@ export function transition(
   event: MatchEvent,
   now: number,
 ): MatchState {
-  // 前進中の端到達・制限時間満了は最優先: 「前進中いつでも、マーカーが相手陣地の端に到達した瞬間に確定
-  // （投票を待たない）」「制限時間満了時点でも同様」。これらでfinishedになった場合は、
-  // 元のイベントより確定を優先して即返す。
+  // 前進中の端到達・制限時間満了は最優先。ラスト1答への指名も同じ時刻に受ける。
+  // 延長で中央を越えてfinishedになった場合は、確定を優先して指名を拒否する。
+  validateMatch(state, now);
+  requireValid(!isLegacyMatch(state), "旧試合は閲覧専用です");
   const current = checkTimers(state, now);
-  if (current.phase === "finished" && state.phase !== "finished") {
-    return current;
-  }
+  const next = applyEvent(current, event, now);
+  validateMatch(next, now);
+  return next;
+}
+
+function applyEvent(current: MatchState, event: MatchEvent, now: number): MatchState {
+  requireValid(!!event && typeof event.type === "string", "invalid event");
+  if ((event.type as string) === "FIRST_DONE") throw new IllegalTransitionError("旧操作です。MCを更新してください");
   switch (event.type) {
     case "START_MATCH":
       return applyStartMatch(current, now);
-    case "FIRST_DONE":
-      return applyFirstDone(current, event.team, now);
+    case "NOMINATE_FIRST":
+      return nominateFirst(current, event.team, now);
+    case "COMPLETE_FIRST_ANSWER":
+      return completeFirstAnswer(current, now);
+    case "CONFIRM_MATCH_RESULT": {
+      requireValid(current.decisionId === event.decisionId && allowedResults(current).includes(event.result),
+        "この結果は確定できません");
+      const arrival = current.progress.kind === "decision" && current.progress.cause === "edge";
+      return finish(current, event.result, arrival ? "arrival" : "time_limit", getMarkerPosition(current, now));
+    }
     case "NOMINATE":
       return applyNominate(current, now);
     case "VOTE_RESULT":
@@ -676,10 +771,8 @@ export function transition(
     case "NEW_MATCH":
       return applyNewMatch(current, event);
     default: {
-      const _exhaustive: never = event;
-      throw new IllegalTransitionError(
-        `Unknown event: ${JSON.stringify(_exhaustive)}`,
-      );
+      event satisfies never;
+      throw new IllegalTransitionError("Unknown event");
     }
   }
 }
@@ -706,11 +799,8 @@ function currentRunnerName(roster: TeamRoster): string {
 export function currentWriter(
   state: MatchState,
 ): { team: TeamId; name: string } | null {
-  const inBothWritingPhase =
-    state.phase === "initial_writing" || state.phase === "tie_writing";
-  if (inBothWritingPhase && !state.bothWritingFirstDone) return null;
-  if (!inBothWritingPhase && state.phase !== "challenge_writing") return null;
-  const defending = state.defendingTeam;
+  if (state.phase === "voting") return null;
+  const defending = state.progress?.kind === "presenting" ? otherTeam(state.progress.team) : state.defendingTeam;
   if (!defending) return null;
   return { team: defending, name: currentRunnerName(state.teams[defending]) };
 }
@@ -724,7 +814,7 @@ export function currentWriters(
 ): { team: TeamId; name: string }[] {
   const inBothWritingPhase =
     state.phase === "initial_writing" || state.phase === "tie_writing";
-  if (inBothWritingPhase && !state.bothWritingFirstDone) {
+  if (inBothWritingPhase && (state.progress?.kind === "thinking" || state.progress?.kind === "lastChoose")) {
     return (["red", "blue"] as const).map((team) => ({
       team,
       name: currentRunnerName(state.teams[team]),
@@ -732,4 +822,115 @@ export function currentWriters(
   }
   const single = currentWriter(state);
   return single ? [single] : [];
+}
+
+function validCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+/** 画面では累積欠落だけを「不明」として許容し、判定・保存では必ず検証する。 */
+export function validateMatch(state: MatchState, now: number, display = false): void {
+  const { config, movement, phase, progress, advancingTeam, defendingTeam } = state;
+  requireValid(!!config && !!movement, "missing marker data");
+  const speed = advanceSpeed(config, state.speedMultiplier);
+  requireValid(Number.isFinite(now) && Number.isFinite(config.laneLength) && config.laneLength > 0 &&
+    Number.isFinite(config.centerToEdgeMs) && config.centerToEdgeMs > 0 &&
+    Number.isFinite(state.speedMultiplier) && Number.isFinite(speed) && speed > 0, "invalid match settings");
+  const inLane = (x: number) => Number.isFinite(x) && x >= 0 && x <= config.laneLength;
+  if (movement.status === "advancing") {
+    requireValid(Number.isFinite(movement.startTime) && inLane(movement.startPosition) &&
+      isTeam(advancingTeam) && movement.direction === directionFor(advancingTeam), "invalid movement");
+  } else {
+    requireValid(movement.status === "idle" || (movement.status === "frozen" && inLane(movement.position)),
+      "invalid stopped position");
+  }
+  validateLimit(config.matchTimeLimitMs);
+  const missing = display && state.timeLimitElapsedMs === undefined;
+  if (!missing) readTimerBudget(state, now);
+  if (isLegacyMatch(state)) return;
+  requireValid(state.schemaVersion === 2 && !!progress && validCount(state.decisionId) &&
+    validCount(state.votingRoundId) && !!state.audienceVotes && validCount(state.audienceVotes.red) && validCount(state.audienceVotes.blue),
+    "invalid match version or counters");
+  requireValid(typeof state.topic === "string" && typeof state.qrVisible === "boolean" &&
+    (phase === "setup" ? state.matchStartTime === null : Number.isFinite(state.matchStartTime)), "invalid match data");
+  for (const team of ["red", "blue"] as const) {
+    const roster = state.teams?.[team];
+    const answerer = state.currentAnswerer?.[team];
+    requireValid(!!roster && typeof roster.name === "string" && Array.isArray(roster.members) &&
+      roster.members.length >= MIN_TEAM_SIZE && roster.members.length <= MAX_TEAM_SIZE &&
+      roster.members.every(name => typeof name === "string") && validCount(roster.nextRunnerIndex) &&
+      roster.nextRunnerIndex < roster.members.length && (answerer === null || roster.members.includes(answerer)),
+      "invalid roster or answerer");
+  }
+  const both = phase === "initial_writing" || phase === "tie_writing";
+  const voting = phase === "voting";
+  const active = both || phase === "challenge_writing" || voting;
+  const roles = isTeam(advancingTeam) && defendingTeam === otherTeam(advancingTeam);
+  const stopped = movement.status === "frozen";
+  const limit = config.matchTimeLimitMs;
+  const expired = limit !== null && (missing || state.timeLimitElapsedMs === limit);
+  const regular = limit === null || missing || state.timeLimitElapsedMs < limit;
+  const edge = movement.status === "frozen" && (movement.position === 0 || movement.position === config.laneLength);
+  const correctTime = (cause: string) => cause === "edge" ? regular && edge : expired;
+  const playing = ["regular", "last", "overtime"].includes(progress.kind);
+  requireValid(playing ? roles : advancingTeam === null && defendingTeam === null, "invalid team roles");
+  if (phase !== "finished") {
+    requireValid(state.winner === null && state.matchEndReason === null, "premature result");
+  }
+  if (both && !playing) {
+    requireValid(phase === "initial_writing" ? movement.status === "idle" : stopped, "invalid writing position");
+  }
+  switch (progress.kind) {
+    case "inactive":
+      if (phase === "setup") {
+        requireValid(movement.status === "idle" && (missing || state.timeLimitElapsedMs === 0), "invalid setup");
+      } else {
+        requireValid(phase === "finished" && stopped && (state.winner === null || isTeam(state.winner)) &&
+          ((state.matchEndReason === "arrival" && edge && regular) ||
+            (state.matchEndReason === "time_limit" && expired)), "invalid result");
+      }
+      break;
+    case "thinking":
+      requireValid(both && regular && (limit === null ? progress.thinkingSinceMs === null :
+        Number.isFinite(progress.thinkingSinceMs)), "invalid thinking timer");
+      break;
+    case "lastChoose":
+      requireValid(both && expired, "invalid last choice");
+      break;
+    case "presenting":
+      requireValid(both && isTeam(progress.team) && typeof progress.expired === "boolean" &&
+        (progress.expired ? expired : regular), "invalid presentation");
+      break;
+    case "lastAnswered":
+      requireValid(both && expired && isTeam(progress.team) && state.decisionId > 0, "invalid last answer");
+      break;
+    case "regular":
+      requireValid(active && regular && (voting ? stopped : movement.status === "advancing"), "invalid regular play");
+      break;
+    case "last":
+      requireValid(active && stopped && ["edge", "both", "time"].includes(progress.cause) &&
+        correctTime(progress.cause), "invalid last vote");
+      break;
+    case "overtime":
+      requireValid(expired && advancingTeam === progress.comebackTeam &&
+        ((phase === "challenge_writing" && movement.status === "advancing") || (voting && stopped)),
+        "invalid overtime");
+      break;
+    case "decision": {
+      const { cause, tally, result } = progress;
+      requireValid(phase === "decision" && stopped && state.decisionId > 0 &&
+        ["edge", "time", "both", "overtime"].includes(cause) && correctTime(cause) &&
+        !!tally && validCount(tally.red) && validCount(tally.blue) &&
+        ["audience", "manual"].includes(tally.source) && (isTeam(result) || result === "draw"), "invalid decision");
+      const leader = laneLeader(state);
+      const tied = tally.red === tally.blue;
+      const mostVotes = tally.red > tally.blue ? "red" : "blue";
+      requireValid(result === (tied ? leader ?? "draw" : mostVotes) &&
+        (leader === null || result === leader), "inconsistent result");
+      break;
+    }
+    default:
+      throw new IllegalTransitionError("invalid progress");
+  }
+  nextBoundary(state);
 }

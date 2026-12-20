@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { currentWriters, type MatchEvent, type MatchState, type TeamId } from "@don-oogiri/engine";
+import { useEffect, useRef, useState } from "react";
+import { allowedResults, laneLeader, currentWriters, type Result, type MatchEvent, type MatchState, type TeamId } from "@don-oogiri/engine";
+import { describeStatus } from "./MarkerBar.js";
 
 interface MatchControlsProps {
   state: MatchState;
@@ -10,19 +11,13 @@ interface MatchControlsProps {
  * 投影画面（MarkerBar.describeStatus）と同じ言葉遣いに揃えた、フェーズの短い説明。
  * MCと投影画面を見比べたときに表記が食い違わないようにする。
  */
-const PHASE_LABEL: Record<MatchState["phase"], string> = {
-  setup: "準備中",
-  initial_writing: "両チーム回答中",
-  voting: "投票中",
-  challenge_writing: "阻止する側が挑戦の回答を執筆中",
-  tie_writing: "同数につき両チーム書き直し中（両チーム回答中）",
-  finished: "試合終了",
-};
-
-type HotkeyId = "start_match" | "first_done_red" | "first_done_blue" | "nominate" | "close_voting";
+function phaseLabel(state: MatchState) {
+  if (state.phase === "challenge_writing" && state.progress?.kind === "regular") return "挑戦者が執筆中";
+  return describeStatus(state);
+}
 
 interface HotkeyAction {
-  id: HotkeyId;
+  label: string;
   event: MatchEvent;
   keys: readonly string[];
   /** ボタン脇・凡例に表示する短いラベル。 */
@@ -34,39 +29,36 @@ const ANY_ARROW_HINT = "矢印キー";
 const TEXT_INPUT_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
 
 /**
- * 今この瞬間キーボードから叩ける操作の一覧（renderActionsが表示するボタンと一対一）。
+ * 今この瞬間キーボードから叩ける操作の一覧（進行欄が表示するボタンと一対一）。
  * キー割り当てのボタン表示(KeyHint)とキー入力の実処理(useHotkeys)の両方がこの一箇所だけを
  * 参照するようにして、表示と実際の挙動がズレないようにする。
- * どちらのチームか指定する必要がある操作（執筆完了）は赤=左キー・青=右キー、
- * 指定不要な操作（試合開始・指名・投票締め切り）はいずれかの矢印キー。
+ * どちらのチームか指定する必要がある操作（先答側の指名）は赤=左キー・青=右キー、
+ * 指定不要な操作（試合開始・回答完了・後攻指名・投票締め切り）はいずれかの矢印キー。
  */
 function getHotkeyActions(state: MatchState): HotkeyAction[] {
-  if (state.phase === "setup") {
-    return [
-      { id: "start_match", event: { type: "START_MATCH" }, keys: ANY_ARROW_KEYS, keyHint: ANY_ARROW_HINT },
-    ];
+  const single = (label: string, event: MatchEvent) => [
+    { event, label, keys: ANY_ARROW_KEYS, keyHint: ANY_ARROW_HINT },
+  ];
+  if (state.phase === "setup") return single("試合開始", { type: "START_MATCH" });
+  if (state.phase === "voting") return single("投票を締め切る", { type: "CLOSE_VOTING" });
+  switch (state.progress.kind) {
+    case "thinking":
+    case "lastChoose":
+      return [
+        { label: "🔴 赤チーム 指名", event: { type: "NOMINATE_FIRST", team: "red" }, keys: ["ArrowLeft"], keyHint: "←" },
+        { label: "🔵 青チーム 指名", event: { type: "NOMINATE_FIRST", team: "blue" }, keys: ["ArrowRight"], keyHint: "→" },
+      ];
+    case "presenting":
+      return single(state.progress.expired ? "回答完了" : "回答完了（前進開始）", { type: "COMPLETE_FIRST_ANSWER" });
+    case "last":
+    case "lastAnswered":
+      return single("指名（ラスト1答→投票開始）", { type: "NOMINATE" });
+    case "regular":
+    case "overtime":
+      return single("指名（前進ストップ→投票開始）", { type: "NOMINATE" });
+    default:
+      return [];
   }
-
-  const inBothWritingPhase = state.phase === "initial_writing" || state.phase === "tie_writing";
-
-  if (inBothWritingPhase && !state.bothWritingFirstDone) {
-    return [
-      { id: "first_done_red", event: { type: "FIRST_DONE", team: "red" }, keys: ["ArrowLeft"], keyHint: "←" },
-      { id: "first_done_blue", event: { type: "FIRST_DONE", team: "blue" }, keys: ["ArrowRight"], keyHint: "→" },
-    ];
-  }
-
-  if ((inBothWritingPhase || state.phase === "challenge_writing") && state.movement.status === "advancing") {
-    return [{ id: "nominate", event: { type: "NOMINATE" }, keys: ANY_ARROW_KEYS, keyHint: ANY_ARROW_HINT }];
-  }
-
-  if (state.phase === "voting") {
-    return [
-      { id: "close_voting", event: { type: "CLOSE_VOTING" }, keys: ANY_ARROW_KEYS, keyHint: ANY_ARROW_HINT },
-    ];
-  }
-
-  return [];
 }
 
 /**
@@ -74,14 +66,14 @@ function getHotkeyActions(state: MatchState): HotkeyAction[] {
  * 観客投票を使わない場合の票数手入力(VoteForm)や運用ツール(OpsPanel)など、進行の主線から外れる・
  * 数値入力を伴う操作にはキーを割り当てない。
  */
-function useHotkeys(state: MatchState, onSend: (event: MatchEvent) => void) {
+function useHotkeys(actions: HotkeyAction[], onSend: (event: MatchEvent) => void) {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.repeat) return;
+      if (e.repeat || e.isComposing || document.querySelector("dialog[open]")) return;
       const target = e.target as HTMLElement | null;
-      if (target && TEXT_INPUT_TAGS.has(target.tagName)) return;
+      if (target && (target.isContentEditable || TEXT_INPUT_TAGS.has(target.tagName))) return;
 
-      const action = getHotkeyActions(state).find((a) => a.keys.includes(e.key));
+      const action = actions.find((a) => a.keys.includes(e.key));
       if (!action) return;
       e.preventDefault();
       onSend(action.event);
@@ -89,26 +81,39 @@ function useHotkeys(state: MatchState, onSend: (event: MatchEvent) => void) {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [state, onSend]);
+  }, [actions, onSend]);
 }
 
-export function MatchControls({ state, onSend }: MatchControlsProps) {
+export function MatchControls({ state, onSend, enabled, error }: MatchControlsProps & {
+  enabled: boolean;
+  error: string | null;
+}) {
   const writers = currentWriters(state);
-  useHotkeys(state, onSend);
+  const actions = enabled ? getHotkeyActions(state) : [];
+  const results = enabled ? allowedResults(state) : [];
+  const lastSent = useRef<MatchState | null>(null);
+  function send(event: MatchEvent) {
+    if (!enabled || lastSent.current === state) return;
+    lastSent.current = state;
+    onSend(event);
+  }
+  useEffect(() => { lastSent.current = null; }, [error]);
+  useHotkeys(actions, send);
 
   return (
     <div className="match-controls">
       <h2>状態</h2>
-      <p className="hotkey-legend">
-        ⌨️ 矢印キーで操作可（対応する操作はボタンに表示）。赤/青の指定が要る操作は 🔴=←
-        /🔵=→、不要な操作はいずれかの矢印キー
-      </p>
+      {actions.length > 0 && (
+        <p className="hotkey-legend">
+          ⌨️ {actions.map(action => action.keyHint + "： " + action.label).join(" ／ ")}
+        </p>
+      )}
       <WritingStatusBanner state={state} writers={writers} />
       <dl className="status-grid">
         <dt>お題</dt>
         <dd className="status-grid__topic">{state.topic}</dd>
         <dt>フェーズ</dt>
-        <dd>{PHASE_LABEL[state.phase]}</dd>
+        <dd>{phaseLabel(state)}</dd>
         <dt>進んでる側</dt>
         <dd>{state.advancingTeam ? teamLabel(state, state.advancingTeam) : "-"}</dd>
         <dt>阻止する側</dt>
@@ -121,7 +126,27 @@ export function MatchControls({ state, onSend }: MatchControlsProps) {
         <dd>{state.movement.status}</dd>
       </dl>
 
-      <div className="actions">{renderActions(state, onSend)}</div>
+      {enabled && state.progress.kind === "lastAnswered" && (
+        <p>このままMCが裁定するか、もう一方を指名して投票を開始できます。</p>
+      )}
+      {enabled && state.progress.kind === "decision" && <DecisionReason state={state} />}
+      <div className="actions">
+        {state.phase === "voting" && enabled && (
+          <p className="audience-tally">
+            観客投票 現在の集計: 🔴 {state.audienceVotes.red} - 🔵 {state.audienceVotes.blue}
+          </p>
+        )}
+        {actions.map(action => (
+          <button key={action.label} className={state.phase === "voting" ? "close-voting" : undefined}
+            onClick={e => { if (e.detail < 2) send(action.event); }}>
+            {action.label}<KeyHint action={action} />
+          </button>
+        ))}
+        {state.phase === "voting" && enabled && <VotingControls state={state} onSend={send} />}
+        {results.length > 0 && (
+          <ResultControl key={state.decisionId} state={state} results={results} onSend={send} error={error} />
+        )}
+      </div>
 
       {state.phase === "finished" && (
         <p className="winner-banner">
@@ -166,71 +191,88 @@ function teamLabel(state: MatchState, team: TeamId): string {
   return `${team === "red" ? "🔴" : "🔵"} ${state.teams[team].name}`;
 }
 
-function KeyHint({ hotkeys, id }: { hotkeys: HotkeyAction[]; id: HotkeyId }) {
-  const label = hotkeys.find((a) => a.id === id)?.keyHint;
-  if (!label) return null;
-  return <span className="key-hint">{label}</span>;
+function KeyHint({ action }: { action: HotkeyAction }) {
+  return <span className="key-hint">{action.keyHint}</span>;
 }
 
-function renderActions(state: MatchState, onSend: (event: MatchEvent) => void) {
-  const hotkeys = getHotkeyActions(state);
+function resultLabel(state: MatchState, result: Result) {
+  if (result === "draw") return "引き分け";
+  return (result === "red" ? "赤の勝ち" : "青の勝ち") + "（" + state.teams[result].name + "）";
+}
 
-  if (state.phase === "setup") {
-    return (
-      <button onClick={() => onSend({ type: "START_MATCH" })}>
-        試合開始
-        <KeyHint hotkeys={hotkeys} id="start_match" />
-      </button>
-    );
+function DecisionReason({ state }: { state: MatchState }) {
+  if (state.progress.kind !== "decision") return null;
+  const { tally, result, cause } = state.progress;
+  const leader = laneLeader(state);
+  const reason = { edge: "端到達", time: "時間切れ", both: "時間切れ・端到達", overtime: "延長" };
+  return (
+    <p>
+      {reason[cause]} ／ {tally.source === "manual" ? "手入力" : "観客票"}　🔴 {tally.red} - 🔵 {tally.blue}
+      <br />{leader ? teamLabel(state, leader) + " 優勢" : "中央・互角"}
+      {tally.red === tally.blue ? "・同票" : "・票差あり"}<br />
+      結果候補　<strong>{resultLabel(state, result)}</strong>
+    </p>
+  );
+}
+
+function ResultControl({ state, results, onSend, error }: MatchControlsProps & { results: Result[]; error: string | null }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [selected, setSelected] = useState<Result | null>(null);
+  const [sending, setSending] = useState(false);
+  const result = results.length === 1 ? results[0] : selected;
+
+  function cancel() {
+    dialog.current?.close();
+    trigger.current?.focus();
+    setSelected(null);
+    setSending(false);
   }
+  useEffect(() => {
+    if (error && dialog.current?.open) cancel();
+  }, [error]);
 
-  const inBothWritingPhase = state.phase === "initial_writing" || state.phase === "tie_writing";
-
-  if (inBothWritingPhase && !state.bothWritingFirstDone) {
-    return (
-      <>
-        <button onClick={() => onSend({ type: "FIRST_DONE", team: "red" })}>
-          🔴 赤チーム 執筆完了（先着）
-          <KeyHint hotkeys={hotkeys} id="first_done_red" />
-        </button>
-        <button onClick={() => onSend({ type: "FIRST_DONE", team: "blue" })}>
-          🔵 青チーム 執筆完了（先着）
-          <KeyHint hotkeys={hotkeys} id="first_done_blue" />
-        </button>
-      </>
-    );
-  }
-
-  if ((inBothWritingPhase || state.phase === "challenge_writing") && state.movement.status === "advancing") {
-    return (
-      <button onClick={() => onSend({ type: "NOMINATE" })}>
-        指名（前進ストップ→投票開始）
-        <KeyHint hotkeys={hotkeys} id="nominate" />
-      </button>
-    );
-  }
-
-  if (state.phase === "voting") {
-    return <VotingControls state={state} onSend={onSend} />;
-  }
-
-  return null;
+  return (
+    <>
+      <button ref={trigger} onClick={() => {
+        dialog.current?.showModal();
+        back.current?.focus();
+      }}>勝敗を確定する</button>
+      <dialog ref={dialog} className="result-dialog" aria-labelledby="result-title"
+        onCancel={e => { e.preventDefault(); if (!sending) cancel(); }}>
+        <h2 id="result-title">試合結果の確認</h2>
+        <p>{teamLabel(state, "red")} vs {teamLabel(state, "blue")}</p>
+        {results.length === 1 ? <DecisionReason state={state} /> : (
+          <fieldset disabled={sending}>
+            <legend>結果を選択</legend>
+            {results.map(choice => (
+              <label key={choice}>
+                <input type="radio" name="result" checked={selected === choice}
+                  onChange={() => setSelected(choice)} />
+                {resultLabel(state, choice)}
+              </label>
+            ))}
+          </fieldset>
+        )}
+        <p>確定すると試合が終了します。</p>
+        <button ref={back} disabled={sending} onClick={cancel}>戻る</button>
+        <button className="button-danger" disabled={sending || !result} onClick={() => {
+          if (!result || sending) return;
+          setSending(true);
+          onSend({ type: "CONFIRM_MATCH_RESULT", decisionId: state.decisionId, result });
+        }}>{sending ? "送信中…" : "この結果で確定"}</button>
+      </dialog>
+    </>
+  );
 }
 
 function VotingControls({ state, onSend }: MatchControlsProps) {
-  const hotkeys = getHotkeyActions(state);
-
   return (
     <div className="voting-controls">
-      <p className="audience-tally">
-        観客投票 現在の集計: 🔴 {state.audienceVotes.red} - 🔵 {state.audienceVotes.blue}
-      </p>
-      <button className="close-voting" onClick={() => onSend({ type: "CLOSE_VOTING" })}>
-        投票を締め切る（この集計で確定）
-        <KeyHint hotkeys={hotkeys} id="close_voting" />
-      </button>
+      {state.progress.kind !== "regular" && <p>集計後、続行または勝敗確認に進みます。</p>}
       <fieldset className="manual-vote-fallback">
-        <legend>観客投票を使わない場合：票数を手入力して確定</legend>
+        <legend>票数を手入力</legend>
         <VoteForm onSend={onSend} />
       </fieldset>
     </div>
@@ -261,8 +303,9 @@ function VoteForm({ onSend }: { onSend: (event: MatchEvent) => void }) {
           onChange={(e) => setBlueVotes(Number(e.target.value))}
         />
       </label>
-      <button onClick={() => onSend({ type: "VOTE_RESULT", redVotes, blueVotes })}>
-        投票確定
+      <button disabled={![redVotes, blueVotes].every(n => Number.isSafeInteger(n) && n >= 0)}
+        onClick={() => onSend({ type: "VOTE_RESULT", redVotes, blueVotes })}>
+        票数を確定
       </button>
     </div>
   );

@@ -88,6 +88,20 @@ export function clearStoredMatchId(): void {
   removeStored(MATCH_ID_KEY);
 }
 
+/** 操作権限は接続先とセッションの組で分離し、投影URLには含めない。 */
+export function mcKey(serverUrl: string, matchId: string): string {
+  return "donOogiri.mc." + JSON.stringify([serverUrl, matchId]);
+}
+
+export function readMcToken(key: string): string | null {
+  return readStored(key);
+}
+
+export function storeMcToken(key: string, token: string | null): void {
+  if (token) writeStored(key, token);
+  else removeStored(key);
+}
+
 /** 参加者一覧（事前登録した名前のプール）。試合作成フォームのメンバー欄で選択入力するために使う。 */
 export function resolveParticipantRoster(): string[] {
   const stored = readStored(PARTICIPANT_ROSTER_KEY);

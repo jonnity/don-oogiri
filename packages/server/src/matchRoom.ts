@@ -3,7 +3,8 @@ import {
   createMatch,
   IllegalTransitionError,
   nextWakeTime,
-  readTimerBudget,
+  validateMatch,
+  isLegacyMatch,
   transition,
   type ClientMessage,
   type CreateMatchRequest,
@@ -22,13 +23,17 @@ const STORAGE_KEY = "match";
  * 旧フィールド名で保存された試合中のデータもフォールバックとして拾う。
  */
 function normalizeMatch(match: MatchState, now: number): MatchState {
-  const legacy = match as MatchState & { initialFirstDone?: boolean };
+  if (!isLegacyMatch(match)) {
+    validateMatch(match, now);
+    return match;
+  }
+  const legacy = match as MatchState & { initialFirstDone?: boolean; bothWritingFirstDone?: boolean };
   const normalized = {
     ...match,
     topic: match.topic ?? "",
     qrVisible: match.qrVisible ?? true,
     speedMultiplier: match.speedMultiplier ?? 1,
-    bothWritingFirstDone: match.bothWritingFirstDone ?? legacy.initialFirstDone ?? false,
+    bothWritingFirstDone: legacy.bothWritingFirstDone ?? legacy.initialFirstDone ?? false,
     currentAnswerer: match.currentAnswerer ?? { red: null, blue: null },
     // 制限時間はこのバージョンで追加されたフィールド。旧データはnull(制限時間なし/未開始)で
     // 補う。300000のような既定値で埋めると、進行中の旧試合が復元直後に強制終了しかねない。
@@ -39,7 +44,7 @@ function normalizeMatch(match: MatchState, now: number): MatchState {
     timeLimitElapsedMs: match.timeLimitElapsedMs ?? 0,
     config: { ...match.config, matchTimeLimitMs: match.config.matchTimeLimitMs ?? null },
   };
-  readTimerBudget(normalized, now);
+  validateMatch(normalized, now);
   return normalized;
 }
 
@@ -53,28 +58,56 @@ export class MatchRoom implements DurableObject {
   private votedTeamByVoter = new Map<string, { round: number; team: TeamId }>();
   private match: MatchState | null = null;
   private loaded = false;
+  private mcToken: string | undefined;
+  private pending: Promise<void> = Promise.resolve();
+
+  /** 読み込みから保存・アラーム更新・配信までを入力順に処理する。 */
+  private serialize<T>(run: (now: number) => Promise<T>): Promise<T> {
+    const result = this.pending.then(() => run(Date.now()));
+    this.pending = result.then(() => undefined, () => undefined);
+    return result;
+  }
 
   constructor(state: DurableObjectState, _env: Env) {
     this.state = state;
   }
 
-  private async load(): Promise<void> {
+  private async load(now: number): Promise<void> {
     if (this.loaded) return;
     const stored = await this.state.storage.get<MatchState>(STORAGE_KEY);
-    this.match = stored ? normalizeMatch(stored, Date.now()) : null;
+    this.mcToken = await this.state.storage.get<string>("mcToken");
+    this.match = stored ? normalizeMatch(stored, now) : null;
     this.loaded = true;
   }
 
-  private async save(match: MatchState): Promise<void> {
+  private async save(match: MatchState, now = Date.now(), token?: string): Promise<void> {
     // 新しい保存値には旧配信向けの補完を許さない。
     if (match.timeLimitElapsedMs === undefined) {
       throw new IllegalTransitionError("missing timeLimitElapsedMs");
     }
-    readTimerBudget(match, Date.now());
+    validateMatch(match, now);
+    if (token) {
+      await this.state.storage.put({ [STORAGE_KEY]: match, mcToken: token });
+      this.mcToken = token;
+    } else {
+      await this.state.storage.put(STORAGE_KEY, match);
+    }
     this.match = match;
-    await this.state.storage.put(STORAGE_KEY, match);
     await this.syncAlarm(match);
-    this.broadcast(match);
+    this.broadcast(match, now);
+  }
+
+  private async settle(now: number): Promise<boolean> {
+    await this.load(now);
+    if (!this.match || isLegacyMatch(this.match)) return false;
+    const next = checkTimers(this.match, now);
+    if (next === this.match) return false;
+    await this.save(next, now);
+    return true;
+  }
+
+  private authorized(message: ClientMessage): boolean {
+    return !!this.match && !isLegacyMatch(this.match) && !!this.mcToken && message?.mcToken === this.mcToken;
   }
 
   private async syncAlarm(match: MatchState): Promise<void> {
@@ -86,11 +119,11 @@ export class MatchRoom implements DurableObject {
     }
   }
 
-  private broadcast(match: MatchState): void {
+  private broadcast(match: MatchState, now: number): void {
     const message: ServerMessage = {
       type: "state",
       state: match,
-      serverTime: Date.now(),
+      serverTime: now,
     };
     const payload = JSON.stringify(message);
     for (const ws of this.sessions) {
@@ -102,22 +135,26 @@ export class MatchRoom implements DurableObject {
     }
   }
 
-  async fetch(request: Request): Promise<Response> {
+  fetch(request: Request): Promise<Response> {
+    return this.serialize(now => this.handleRequest(request, now));
+  }
+
+  private async handleRequest(request: Request, now: number): Promise<Response> {
     try {
-      await this.load();
+      await this.settle(now);
     } catch {
       return this.errorResponse(new Error("failed to load match"), 500);
     }
     const url = new URL(request.url);
 
     if (url.pathname.endsWith("/ws")) {
-      return this.handleWebSocketUpgrade(request);
+      return this.handleWebSocketUpgrade(request, now);
     }
     if (url.pathname === "/create" && request.method === "POST") {
-      return this.handleCreate(request);
+      return this.handleCreate(request, now);
     }
     if (url.pathname === "/event" && request.method === "POST") {
-      return this.handleEvent(request);
+      return this.handleEvent(request, now);
     }
     if (url.pathname === "/state" && request.method === "GET") {
       return this.jsonResponse(this.match);
@@ -125,7 +162,7 @@ export class MatchRoom implements DurableObject {
     return new Response("Not found", { status: 404 });
   }
 
-  private handleWebSocketUpgrade(request: Request): Response {
+  private handleWebSocketUpgrade(request: Request, now: number): Response {
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("Expected websocket", { status: 426 });
     }
@@ -135,7 +172,7 @@ export class MatchRoom implements DurableObject {
     const server = pair[1];
     server.accept();
     this.sessions.add(server);
-    if (voterId) {
+    if (voterId !== null) {
       this.voterIds.set(server, voterId);
     }
 
@@ -143,7 +180,7 @@ export class MatchRoom implements DurableObject {
       const message: ServerMessage = {
         type: "state",
         state: this.match,
-        serverTime: Date.now(),
+        serverTime: now,
       };
       server.send(JSON.stringify(message));
     }
@@ -163,10 +200,21 @@ export class MatchRoom implements DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  private async handleClientMessage(
+  private handleClientMessage(
     ws: WebSocket,
     data: string | ArrayBuffer,
   ): Promise<void> {
+    return this.serialize(async now => {
+      try {
+        await this.settle(now);
+        await this.processMessage(ws, data, now);
+      } catch {
+        this.sendError(ws, "試合を読み込めませんでした");
+      }
+    });
+  }
+
+  private async processMessage(ws: WebSocket, data: string | ArrayBuffer, now: number): Promise<void> {
     let message: ClientMessage;
     try {
       message = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
@@ -174,8 +222,8 @@ export class MatchRoom implements DurableObject {
       this.sendError(ws, "invalid JSON message");
       return;
     }
-    if (message.type !== "event") {
-      this.sendError(ws, `unknown message type: ${(message as { type?: string }).type}`);
+    if (message?.type !== "event" || !message.event) {
+      this.sendError(ws, "invalid event message");
       return;
     }
     if (!this.match) {
@@ -183,12 +231,16 @@ export class MatchRoom implements DurableObject {
       return;
     }
     if (message.event.type === "AUDIENCE_VOTE_CAST") {
-      await this.handleAudienceVoteCast(ws, message.event.team);
+      await this.handleAudienceVoteCast(ws, message.event.team, now);
+      return;
+    }
+    if (this.voterIds.has(ws) || !this.authorized(message)) {
+      this.sendError(ws, "MCの操作権限がありません。新しいMCでセッションを作成してください", "forbidden");
       return;
     }
     try {
-      const next = transition(this.match, message.event, Date.now());
-      await this.save(next);
+      const next = transition(this.match, message.event, now);
+      await this.save(next, now);
     } catch (err) {
       this.sendError(ws, err instanceof IllegalTransitionError ? err.message : "unexpected error");
     }
@@ -198,7 +250,7 @@ export class MatchRoom implements DurableObject {
    * 観客の1票。voterId必須。同一ラウンド内であれば票の変更（再選択）を許容し、
    * 旧選択を取り消して新選択に付け替える。
    */
-  private async handleAudienceVoteCast(ws: WebSocket, team: TeamId): Promise<void> {
+  private async handleAudienceVoteCast(ws: WebSocket, team: TeamId, now: number): Promise<void> {
     if (!this.match) return;
     const voterId = this.voterIds.get(ws);
     if (!voterId) {
@@ -212,9 +264,9 @@ export class MatchRoom implements DurableObject {
       const next = transition(
         this.match,
         { type: "AUDIENCE_VOTE_CAST", team, previousTeam },
-        Date.now(),
+        now,
       );
-      await this.save(next);
+      await this.save(next, now);
       // dedup記録はtransition成功後に行う。失敗時に投票権を失わせないため。
       this.votedTeamByVoter.set(voterId, { round: next.votingRoundId, team });
       this.sendVoteAck(ws, true);
@@ -227,8 +279,8 @@ export class MatchRoom implements DurableObject {
     }
   }
 
-  private sendError(ws: WebSocket, msg: string): void {
-    const message: ServerMessage = { type: "error", message: msg };
+  private sendError(ws: WebSocket, msg: string, code?: "forbidden"): void {
+    const message: ServerMessage = { type: "error", message: msg, code };
     ws.send(JSON.stringify(message));
   }
 
@@ -239,41 +291,43 @@ export class MatchRoom implements DurableObject {
     ws.send(JSON.stringify(message));
   }
 
-  private async handleCreate(request: Request): Promise<Response> {
-    const body = (await request.json()) as CreateMatchRequest;
+  private async handleCreate(request: Request, now: number): Promise<Response> {
     try {
+      const body = (await request.json()) as CreateMatchRequest;
       const match = createMatch(body.config, body.red, body.blue, body.topic);
-      await this.save(match);
-      return this.jsonResponse(match);
+      if (this.match || this.mcToken) return this.errorResponse(new Error("match already exists"), 409);
+      const mcToken = crypto.randomUUID();
+      await this.save(match, now, mcToken);
+      return this.jsonResponse({ mcToken });
     } catch (err) {
-      return this.errorResponse(err);
+      return this.errorResponse(err instanceof IllegalTransitionError ? err : new Error("試合を更新できませんでした"));
     }
   }
 
-  private async handleEvent(request: Request): Promise<Response> {
+  private async handleEvent(request: Request, now: number): Promise<Response> {
     if (!this.match) {
       return this.errorResponse(new Error("match not created yet"), 404);
     }
-    const message = (await request.json()) as ClientMessage;
     try {
-      const next = transition(this.match, message.event, Date.now());
-      await this.save(next);
+      const message = (await request.json()) as ClientMessage;
+      if (!this.authorized(message) || message.event?.type === "AUDIENCE_VOTE_CAST") {
+        return this.errorResponse(new Error("MCの操作権限がありません"), 403);
+      }
+      if (message.type !== "event") throw new IllegalTransitionError("invalid event message");
+      const next = transition(this.match, message.event, now);
+      await this.save(next, now);
       return this.jsonResponse(next);
     } catch (err) {
-      return this.errorResponse(err);
+      return this.errorResponse(err instanceof IllegalTransitionError ? err : new Error("試合を更新できませんでした"));
     }
   }
 
-  async alarm(): Promise<void> {
-    await this.load();
-    if (!this.match) return;
-    const next = checkTimers(this.match, Date.now());
-    if (next !== this.match) {
-      await this.save(next);
-    } else {
+  alarm(): Promise<void> {
+    return this.serialize(async now => {
+      if (await this.settle(now)) return;
       // 未到達・未満了なら次の到達/満了予定時刻へアラームを再設定する
-      await this.syncAlarm(this.match);
-    }
+      if (this.match) await this.syncAlarm(this.match);
+    });
   }
 
   private jsonResponse(body: unknown, status = 200): Response {
