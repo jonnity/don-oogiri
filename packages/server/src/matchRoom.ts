@@ -3,6 +3,7 @@ import {
   createMatch,
   IllegalTransitionError,
   nextWakeTime,
+  readTimerBudget,
   transition,
   type ClientMessage,
   type CreateMatchRequest,
@@ -20,9 +21,9 @@ const STORAGE_KEY = "match";
  * 復元されるのを防ぐ。`initialFirstDone`は`bothWritingFirstDone`にリネームされたため、
  * 旧フィールド名で保存された試合中のデータもフォールバックとして拾う。
  */
-function normalizeMatch(match: MatchState): MatchState {
+function normalizeMatch(match: MatchState, now: number): MatchState {
   const legacy = match as MatchState & { initialFirstDone?: boolean };
-  return {
+  const normalized = {
     ...match,
     topic: match.topic ?? "",
     qrVisible: match.qrVisible ?? true,
@@ -38,6 +39,8 @@ function normalizeMatch(match: MatchState): MatchState {
     timeLimitElapsedMs: match.timeLimitElapsedMs ?? 0,
     config: { ...match.config, matchTimeLimitMs: match.config.matchTimeLimitMs ?? null },
   };
+  readTimerBudget(normalized, now);
+  return normalized;
 }
 
 export class MatchRoom implements DurableObject {
@@ -58,11 +61,16 @@ export class MatchRoom implements DurableObject {
   private async load(): Promise<void> {
     if (this.loaded) return;
     const stored = await this.state.storage.get<MatchState>(STORAGE_KEY);
-    this.match = stored ? normalizeMatch(stored) : null;
+    this.match = stored ? normalizeMatch(stored, Date.now()) : null;
     this.loaded = true;
   }
 
   private async save(match: MatchState): Promise<void> {
+    // 新しい保存値には旧配信向けの補完を許さない。
+    if (match.timeLimitElapsedMs === undefined) {
+      throw new IllegalTransitionError("missing timeLimitElapsedMs");
+    }
+    readTimerBudget(match, Date.now());
     this.match = match;
     await this.state.storage.put(STORAGE_KEY, match);
     await this.syncAlarm(match);
@@ -95,7 +103,11 @@ export class MatchRoom implements DurableObject {
   }
 
   async fetch(request: Request): Promise<Response> {
-    await this.load();
+    try {
+      await this.load();
+    } catch {
+      return this.errorResponse(new Error("failed to load match"), 500);
+    }
     const url = new URL(request.url);
 
     if (url.pathname.endsWith("/ws")) {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ClientMessage, MatchEvent, MatchState, ServerMessage } from "@don-oogiri/engine";
+import { readTimerDisplay, type ClientMessage, type MatchEvent, type MatchState } from "@don-oogiri/engine";
 
 export type ConnectionStatus = "idle" | "connecting" | "open" | "closed";
 
@@ -10,6 +10,55 @@ export interface MatchSocket {
   status: ConnectionStatus;
   lastError: string | null;
   sendEvent: (event: MatchEvent) => void;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasMarkerData(value: unknown): value is Pick<MatchState, "config" | "movement"> {
+  if (!isRecord(value) || !isRecord(value.config) || !isRecord(value.movement)) return false;
+  const { config, movement } = value;
+  if (!Number.isFinite(config.laneLength) || !Number.isFinite(config.centerToEdgeMs)) {
+    return false;
+  }
+  switch (movement.status) {
+    case "idle":
+      return true;
+    case "frozen":
+      return Number.isFinite(movement.position);
+    case "advancing":
+      return Number.isFinite(movement.startPosition) &&
+        (movement.direction === 1 || movement.direction === -1);
+    default:
+      return false;
+  }
+}
+
+/** 状態と時差は両方を検証してから一緒に採用する。旧配信の補完は受信値に書き戻さない。 */
+export function readSnapshot(message: unknown, receivedAt: number, bestOffset: number) {
+  if (
+    !isRecord(message) || message.type !== "state" ||
+    typeof message.serverTime !== "number" || !Number.isFinite(message.serverTime) ||
+    !hasMarkerData(message.state)
+  ) {
+    throw new Error("invalid snapshot");
+  }
+  const sample = message.serverTime - receivedAt;
+  const clockOffset = Math.max(bestOffset, sample);
+  const now = receivedAt + clockOffset;
+  if (!Number.isFinite(sample) || !Number.isFinite(now)) {
+    throw new Error("invalid clock offset");
+  }
+  const state = message.state as MatchState;
+  // 壊れた値はここで拒否。値が無いだけの旧形式は拒否せず受け、残量不明（unknown）は表示側で非表示にする。
+  const display = readTimerDisplay(state, now);
+  // 開始前の旧形式（known）だけ消費量0を補う。off・unknown の受信値は書き換えない。
+  const complete = display.kind === "known" && state.timeLimitElapsedMs === undefined;
+  return {
+    state: complete ? { ...state, timeLimitElapsedMs: 0 } : state,
+    clockOffset,
+  };
 }
 
 export function useMatchSocket(baseUrl: string, matchId: string | null): MatchSocket {
@@ -37,22 +86,26 @@ export function useMatchSocket(baseUrl: string, matchId: string | null): MatchSo
     ws.addEventListener("close", () => setStatus("closed"));
     ws.addEventListener("error", () => setStatus("closed"));
     ws.addEventListener("message", (event) => {
-      const message: ServerMessage = JSON.parse(event.data as string);
-      if (message.type === "state") {
-        setState(message.state);
+      try {
+        const message: unknown = JSON.parse(event.data);
+        if (!isRecord(message)) throw new Error("invalid message");
+        if (message.type === "error" && typeof message.message === "string") {
+          setLastError(message.message);
+          return;
+        }
+        // vote_ackはAUDIENCE_VOTE_CASTを送るクライアント(観客ページ)向け。MC操作卓は無視してよい。
+        if (message.type === "vote_ack") return;
         // serverTime - Date.now() は「真のクロックオフセット - 片道ネットワーク遅延」を表す。
         // 遅延は毎回変動しノイズになるので、遅延が最小だった（＝この値が最大だった）サンプルを
         // 採用し続けることで、マーカー位置補間が遅延ジッターで一瞬後退して見える現象を防ぐ。
-        const sample = message.serverTime - Date.now();
-        if (sample > bestClockOffsetRef.current) {
-          bestClockOffsetRef.current = sample;
-          setClockOffset(sample);
-        }
+        const snapshot = readSnapshot(message, Date.now(), bestClockOffsetRef.current);
+        bestClockOffsetRef.current = snapshot.clockOffset;
+        setClockOffset(snapshot.clockOffset);
+        setState(snapshot.state);
         setLastError(null);
-      } else if (message.type === "error") {
-        setLastError(message.message);
+      } catch {
+        setLastError("試合の計時データを読み込めませんでした");
       }
-      // vote_ackはAUDIENCE_VOTE_CASTを送るクライアント(観客ページ)向け。MC操作卓は無視してよい。
     });
 
     return () => {

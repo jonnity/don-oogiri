@@ -7,7 +7,7 @@
   },
   "scripts": {
     "test": "pnpm --filter @don-oogiri/engine test",
-    "test:run": "pnpm --filter @don-oogiri/engine test:run",
+    "test:run": "pnpm --filter @don-oogiri/engine test:run && tsx --tsconfig packages/mc-ui/tsconfig.json --test packages/mc-ui/test/match-timer.test.mjs",
     "dev": "concurrently -n server,mc-ui,audience-ui -c blue,magenta,green \"pnpm:dev:server\" \"pnpm:dev:mc-ui\" \"pnpm:dev:audience-ui\"",
     "dev:server": "pnpm --filter @don-oogiri/server dev",
     "dev:mc-ui": "pnpm --filter @don-oogiri/mc-ui dev",
