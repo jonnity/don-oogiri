@@ -19,6 +19,18 @@ export function observe(page: Page): Observations {
   });
   return cache;
 }
+function badgeFor({ phase, progress, advancingTeam }: MatchState) {
+  if (phase === 'setup') return '準備中';
+  if (phase === 'finished') return '試合終了';
+  if (phase === 'decision') return '勝敗確認中';
+  if (phase === 'voting') return '投票中';
+  if (progress.kind === 'thinking') return '考え中';
+  if (progress.kind === 'presenting') return '発表中';
+  if (progress.kind === 'lastAnswered') return '発表済み';
+  if (progress.kind === 'lastChoose' || progress.kind === 'last') return 'ラスト1答';
+  return advancingTeam === 'red' ? '🔴進行中' : '🔵進行中';
+}
+
 export class Actions implements DemoActions {
   match?: DemoMatch;
   private joined = false;
@@ -72,19 +84,34 @@ export class Actions implements DemoActions {
     let state!: MatchState;
     await expect.poll(async () => matches(state = await this.serverState()), { message: 'Authoritative HTTP state', timeout: 10000 }).toBe(true);
     for (const role of (this.joined ? ['mc', 'projection', 'audience'] : ['mc', 'projection']) as ScreenRole[]) {
-      await expect.poll(() => { const snapshot = this.observations[role].state; return !!snapshot && matches(snapshot) && snapshot.phase === state.phase && isDeepStrictEqual(snapshot.audienceVotes, state.audienceVotes); }, { message: `${role} WS state`, timeout: 10000 }).toBe(true);
+      await expect.poll(() => { const snapshot = this.observations[role].state; return !!snapshot && matches(snapshot) && isDeepStrictEqual(snapshot, state); }, { message: `${role} WS state`, timeout: 10000 }).toBe(true);
       expect(this.observations[role].errors).toEqual([]);
     }
     await this.expectUi(state);
     return state;
   }
   private async expectUi(state: MatchState): Promise<void> {
-    const badge = state.phase === 'setup' ? '準備中' : state.phase === 'voting' ? '投票中' : state.phase === 'finished' ? '試合終了' : state.movement.status === 'advancing' ? `${state.advancingTeam === 'red' ? '🔴' : '🔵'}進行中` : '両チーム回答中';
+    const badge = badgeFor(state);
+    if (state.phase === 'finished') {
+      const result = state.winner ? state.teams[state.winner].name : '引き分け';
+      await expect(this.pages.mc.locator('.winner-banner')).toContainText(result);
+      await expect(this.pages.projection.locator('.projection__winner')).toContainText(result);
+      if (this.joined) await expect(this.pages.audience.locator('.winner-banner')).toContainText(result);
+    } else {
+      for (const page of Object.values(this.pages)) await expect(page.locator('.winner-banner,.projection__winner')).toHaveCount(0);
+    }
     for (const role of ['mc', 'projection'] as const) await expect(this.pages[role].locator('.marker-bar__status')).toContainText(badge);
+    if (state.phase === 'decision' || state.progress.kind === 'lastAnswered') {
+      for (const page of [this.pages.projection, this.pages.audience]) {
+        await expect(page.getByText(/結果候補|勝敗を確定する|現在の集計/)).toHaveCount(0);
+      }
+    }
     if (state.phase === 'voting') await expect(this.pages.mc.locator('.audience-tally')).toContainText(`🔴 ${state.audienceVotes.red} - 🔵 ${state.audienceVotes.blue}`);
     if (this.joined) {
       if (state.phase === 'voting') await expect(this.pages.audience.locator('.voting-section')).toBeVisible();
       else if (state.phase === 'finished') await expect(this.pages.audience.locator('.winner-banner')).toBeVisible();
+      else if (state.phase === 'decision') await expect(this.pages.audience.locator('.phase-label')).toHaveText('勝敗確認中');
+      else if (state.progress.kind === 'lastAnswered') await expect(this.pages.audience.locator('.phase-label')).toHaveText('ラスト1答・発表済み');
       else await expect(this.pages.audience.getByText('投票開始をお待ちください', { exact: true })).toBeVisible();
     }
   }
@@ -92,13 +119,26 @@ export class Actions implements DemoActions {
     await this.pages.mc.getByRole('button', { name: /^試合開始/ }).click();
     await this.expectState({ phase: 'initial_writing' });
   }
-  async firstDone(team: TeamId): Promise<void> {
-    await this.pages.mc.getByRole('button', { name: new RegExp(`${team === 'red' ? '赤' : '青'}チーム 執筆完了`) }).click();
-    await this.expectState(s => s.advancingTeam === team && s.movement.status === 'advancing');
+  async waitForProgress(kind: MatchState['progress']['kind']): Promise<MatchState> {
+    // GETによる期限処理の前に、無操作で配信されたことを確認する。
+    await expect.poll(() => this.observations.mc.state?.progress.kind, { timeout: 70000 }).toBe(kind);
+    return this.expectState(s => s.progress.kind === kind);
+  }
+  async nominateFirst(team: TeamId): Promise<void> {
+    await this.pages.mc.getByRole('button', { name: new RegExp(`${team === 'red' ? '赤' : '青'}チーム 指名`) }).click();
+    await this.expectState(s => s.progress.kind === 'presenting' && s.progress.team === team && !s.advancingTeam);
+  }
+  async completeFirstAnswer(): Promise<void> {
+    const progress = this.observations.mc.state?.progress;
+    if (progress?.kind !== 'presenting') throw new Error('発表中ではありません');
+    const name = progress.expired ? /^回答完了(?!（)/ : /^回答完了（前進開始）/;
+    await this.pages.mc.getByRole('button', { name }).click();
+    await this.expectState(s => progress.expired ? s.progress.kind === 'lastAnswered' : s.advancingTeam === progress.team && s.movement.status === 'advancing');
   }
   async nominate(): Promise<void> {
-    const round = (await this.serverState()).votingRoundId;
-    await this.pages.mc.getByRole('button', { name: /^指名（/ }).click();
+    const { votingRoundId: round, progress } = await this.serverState();
+    const name = ['last', 'lastAnswered'].includes(progress.kind) ? /^指名（ラスト1答→投票開始）/ : /^指名（前進ストップ→投票開始）/;
+    await this.pages.mc.getByRole('button', { name }).click();
     await this.expectState(s => s.phase === 'voting' && s.movement.status === 'frozen' && s.votingRoundId === round + 1);
     await expect(this.pages.audience.getByRole('button', { name: /🔴/ })).toBeVisible();
     await expect(this.pages.audience.getByRole('button', { name: /🔵/ })).toBeVisible();
@@ -126,7 +166,7 @@ export class Actions implements DemoActions {
   async changeVote(team: TeamId): Promise<void> { await this.cast(team, true); }
   async closeVoting(): Promise<void> {
     await this.pages.mc.getByRole('button', { name: /^投票を締め切る/ }).click();
-    await this.expectState(s => s.phase !== 'voting');
+    await this.expectState(s => s.phase !== 'voting' && !s.winner && ['regular', 'thinking', 'decision', 'overtime'].includes(s.progress.kind));
   }
   async hold(ms: number): Promise<void> {
     if (!Number.isFinite(ms) || ms < 0 || ms > 5000) throw new Error('hold must be 0–5000ms');

@@ -39,8 +39,8 @@ app.post("/api/matches", async (c) => {
     headers: { "content-type": "application/json" },
   });
   if (!res.ok) return res;
-  await res.arrayBuffer(); // drain created-state body; client fetches canonical state separately
-  return c.json({ matchId: id.toString() });
+  const { mcToken } = await res.json<{ mcToken: string }>(); // client fetches canonical state separately
+  return c.json({ matchId: id.toString(), mcToken });
 });
 
 app.get("/api/matches/:id", async (c) => {

@@ -29,7 +29,7 @@ pnpm demo basic --max-mib 9
 pnpm demo --help
 ```
 
-`basic`はフォームによる試合作成→観客参加→開始→赤が先着→指名→観客が青に投票→締切→青への反転を見せる。到達時間120秒・制限時間なしを明示する。`issue-1-vote-change`は同じ観客の赤→青への票変更（総数1を維持）と次ラウンドへの投票を確認する。
+`basic`はフォームによる試合作成→観客参加→開始→赤を指名→回答完了→青を指名→観客が青に投票→締切→青への反転を見せる。到達時間120秒・制限時間なしを明示する。`issue-1-vote-change`は同じ観客の赤→青への票変更（総数1を維持）と次ラウンドへの投票を確認する。
 
 シナリオ名は `^[a-z0-9][a-z0-9-]*$`。任意パスや正規表現は指定できない。既定の専用ポートはWorkers18787、inspector19229、MC15173、観客15174。非負整数の `--port-offset` は4ポートすべてに加算する。既存開発サーバは再利用・停止しない。ViteはstrictPort、DO永続化先も実行ごとに分離する。接続先envは子プロセスで上書きするため、通常の `.env`・localStorageの編集は不要。
 
@@ -71,7 +71,8 @@ test('変更された操作を見せる', async ({ demo }) => {
   });
   await demo.joinAudience(match);
   await demo.startMatch();
-  await demo.firstDone('red');
+  await demo.nominateFirst('red');
+  await demo.completeFirstAnswer();
   await demo.hold(1200);
   await demo.nominate();
   await demo.vote('red');
@@ -83,9 +84,11 @@ test('変更された操作を見せる', async ({ demo }) => {
 });
 ```
 
-共通操作は `createMatch / joinAudience / startMatch / firstDone / nominate / vote / changeVote / closeVoting / expectState / hold`。`pages.mc / projection / audience` でPR固有のUI操作・検証もできる。試合作成フォームの人数は両チーム同数1〜3人。`expectState` は部分的な状態かpredicateを受け、HTTP・WS・対応するUI表示を待つ。`hold`は映像を読むためだけの0〜5000ms/回の待機で、状態待機の代用にしない。
+共通操作は `createMatch / joinAudience / startMatch / nominateFirst / completeFirstAnswer / nominate / waitForProgress / vote / changeVote / closeVoting / expectState / hold`。`pages.mc / projection / audience` でPR固有のUI操作・検証もできる。試合作成フォームの人数は両チーム同数1〜3人。`expectState` は部分的な状態かpredicateを受け、HTTP・WS・対応するUI表示を待つ。`hold`は映像を読むためだけの0〜5000ms/回の待機で、状態待機の代用にしない。
 
-ゲーム進行や投票をAPIで直接投入しない。観客の投票済み表示は楽観的なので、投票操作は操作前からのACKとaccepted=true、サーバ集計、MC表示も待つ。vote変更では旧票を取り消した総数を確認する。同数はtie_writing。voterIdや投票済みstorageを消して票を増やさない。マーカー・到達判定は常にサーバ権威。
+ゲーム進行や投票をAPIで直接投入しない。観客の投票済み表示は楽観的なので、投票操作は操作前からのACKとaccepted=true、サーバ集計、MC表示も待つ。vote変更では旧票を取り消した総数を確認する。通常の同票はtie_writing。最後・延長の同票は勝敗確認中となり、中央なら引き分け。voterIdや投票済みstorageを消して票を増やさない。マーカー・到達判定は常にサーバ権威。
+
+`issue-10-overtime` は通常同票から時間切れ、最後の指名と投票、延長の中央越えまでを確認する。自動遷移は `waitForProgress` でWSを先に待ち、その後にHTTPと3画面を照合する。`issue-10-edge` は端到達から手入力と確認取消、`issue-10-solo` は投票なしの裁定、`issue-10-both` は追加指名と投票変更を扱う。先答側の発表後は回答完了、後攻・阻止側は1回の指名で投票する。集計と勝敗確定を分け、確認中は投影・観客に候補や勝者が出ないことを確認する。
 
 録画開始の黒→白校正と作成前の待機カードはfixture専用ページで、アプリに遷移する前だけ表示する。実アプリのDOM、HTTP、WebSocket、時刻を偽装しない。黒ページのload・screenshot完了後、録画と同じscreencastのフレーム到着を監視する。黒判定内の微小な明度変化とscreenshotで再描画を促し、1秒以上にわたるフレーム到着を確認してから白へ切り替える（到着待ちは最大10秒、確認した長さをcalibration.blackFrameSpanMsへ保存）。白の描画もscreenshotで促す。3録画の校正境界PTSとNode時刻で開始を補正し、共通本編長へtrimする。本編終了時刻を記録した後、3ページそれぞれでscreenshotによる強制描画と300ms待機を行い、contextを閉じる前に末尾フレームを確保する。この待機は本編長に含めない。校正往復100ms超・境界不明・1秒超の末尾不足等はエラーにする。ラベルの高さ40px、列幅1120/960/480px（スマホの縦横比維持）。成功後も動画を再生して同期と読みやすさを確認する。
 

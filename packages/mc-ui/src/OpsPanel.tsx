@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { MatchEvent, MatchState } from "@don-oogiri/engine";
+import { canCorrectMarker, type MatchEvent, type MatchState } from "@don-oogiri/engine";
 
 interface OpsPanelProps {
   state: MatchState;
@@ -96,16 +96,12 @@ function MarkerCorrection({ state, onSend }: OpsPanelProps) {
   const [position, setPosition] = useState(() =>
     Math.round(state.config.laneLength / 2),
   );
-  const correctable =
-    (state.phase === "initial_writing" ||
-      state.phase === "challenge_writing" ||
-      state.phase === "voting") &&
-    state.movement.status !== "idle";
+  const correctable = canCorrectMarker(state);
 
   return (
     <fieldset className="ops-panel__section">
       <legend>マーカー位置の手動補正（トラブルリカバリ）</legend>
-      {!correctable && <p>現在は補正できません（マーカーが動き出していません）。</p>}
+      {!correctable && <p>現在は補正できません（{state.movement.status === "idle" ? "前進開始前" : "勝敗確認中または試合終了"}）。</p>}
       <label>
         位置（0〜{state.config.laneLength}、0=赤陣地端 / {state.config.laneLength}=青陣地端）
         <input

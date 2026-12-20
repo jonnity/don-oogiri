@@ -38,7 +38,9 @@ export interface DemoActions {
   createMatch(input: CreateDemoMatchInput): Promise<DemoMatch>;
   joinAudience(match: DemoMatch): Promise<void>;
   startMatch(): Promise<void>;
-  firstDone(team: TeamId): Promise<void>;
+  nominateFirst(team: TeamId): Promise<void>;
+  completeFirstAnswer(): Promise<void>;
+  waitForProgress(kind: MatchState['progress']['kind']): Promise<MatchState>;
   nominate(): Promise<void>;
   vote(team: TeamId): Promise<void>;
   changeVote(team: TeamId): Promise<void>;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { readTimerDisplay, type ClientMessage, type MatchEvent, type MatchState } from "@don-oogiri/engine";
+import { validateMatch, readTimerDisplay, type ClientMessage, type MatchEvent, type MatchState } from "@don-oogiri/engine";
 
 export type ConnectionStatus = "idle" | "connecting" | "open" | "closed";
 
@@ -9,6 +9,7 @@ export interface MatchSocket {
   clockOffset: number;
   status: ConnectionStatus;
   lastError: string | null;
+  denied: boolean;
   sendEvent: (event: MatchEvent) => void;
 }
 
@@ -52,6 +53,7 @@ export function readSnapshot(message: unknown, receivedAt: number, bestOffset: n
   }
   const state = message.state as MatchState;
   // 壊れた値はここで拒否。値が無いだけの旧形式は拒否せず受け、残量不明（unknown）は表示側で非表示にする。
+  validateMatch(state, now, true);
   const display = readTimerDisplay(state, now);
   // 開始前の旧形式（known）だけ消費量0を補う。off・unknown の受信値は書き換えない。
   const complete = display.kind === "known" && state.timeLimitElapsedMs === undefined;
@@ -61,11 +63,13 @@ export function readSnapshot(message: unknown, receivedAt: number, bestOffset: n
   };
 }
 
-export function useMatchSocket(baseUrl: string, matchId: string | null): MatchSocket {
+export function useMatchSocket(baseUrl: string, matchId: string | null, mcToken?: string | null): MatchSocket {
   const [state, setState] = useState<MatchState | null>(null);
   const [clockOffset, setClockOffset] = useState(0);
   const [status, setStatus] = useState<ConnectionStatus>("idle");
   const [lastError, setLastError] = useState<string | null>(null);
+  const [denied, setDenied] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const wsRef = useRef<WebSocket | null>(null);
   const bestClockOffsetRef = useRef(-Infinity);
 
@@ -76,20 +80,31 @@ export function useMatchSocket(baseUrl: string, matchId: string | null): MatchSo
       return;
     }
 
+    setState(null);
+    setDenied(false);
+    setLastError(null);
     bestClockOffsetRef.current = -Infinity;
     const wsUrl = `${baseUrl.replace(/^http/, "ws")}/api/matches/${matchId}/ws`;
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
     setStatus("connecting");
 
-    ws.addEventListener("open", () => setStatus("open"));
-    ws.addEventListener("close", () => setStatus("closed"));
-    ws.addEventListener("error", () => setStatus("closed"));
+    let retry: number | undefined;
+    ws.addEventListener("close", () => {
+      if (wsRef.current !== ws) return;
+      setStatus("closed");
+      retry = window.setTimeout(() => setAttempt(n => n + 1), 2000);
+    });
+    ws.addEventListener("error", () => {
+      if (wsRef.current === ws) setStatus("closed");
+    });
     ws.addEventListener("message", (event) => {
+      if (wsRef.current !== ws) return;
       try {
         const message: unknown = JSON.parse(event.data);
         if (!isRecord(message)) throw new Error("invalid message");
         if (message.type === "error" && typeof message.message === "string") {
+          if (message.code === "forbidden") setDenied(true);
           setLastError(message.message);
           return;
         }
@@ -102,6 +117,7 @@ export function useMatchSocket(baseUrl: string, matchId: string | null): MatchSo
         bestClockOffsetRef.current = snapshot.clockOffset;
         setClockOffset(snapshot.clockOffset);
         setState(snapshot.state);
+        setStatus("open");
         setLastError(null);
       } catch {
         setLastError("試合の計時データを読み込めませんでした");
@@ -109,17 +125,19 @@ export function useMatchSocket(baseUrl: string, matchId: string | null): MatchSo
     });
 
     return () => {
-      ws.close();
+      window.clearTimeout(retry);
       wsRef.current = null;
+      ws.close();
     };
-  }, [baseUrl, matchId]);
+  }, [baseUrl, matchId, attempt]);
 
   function sendEvent(event: MatchEvent): void {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const message: ClientMessage = { type: "event", event };
+    if (denied || !ws || !mcToken || status !== "open" || ws.readyState !== WebSocket.OPEN) return;
+    setLastError(null);
+    const message: ClientMessage = { type: "event", event, mcToken };
     ws.send(JSON.stringify(message));
   }
 
-  return { state, clockOffset, status, lastError, sendEvent };
+  return { state, clockOffset, status, lastError, sendEvent, denied };
 }

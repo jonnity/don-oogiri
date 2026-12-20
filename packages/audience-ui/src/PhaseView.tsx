@@ -12,7 +12,7 @@ interface PhaseViewProps {
 
 /**
  * 観客はゲーム内部の細かいフェーズ(INITIAL_WRITING/TIE_WRITING等)を知る必要がないので、
- * 「投票中か、そうでないか」の2値まで単純化する。投票中は投票UI自体が状態を示すので
+ * 投票中と待機中を基本に、発表済み・勝敗確認中だけ区別する。投票中は投票UI自体が状態を示すので
  * 追加の文言は出さない。
  */
 export function PhaseView({ state, matchId, lastVoteAck, onVote }: PhaseViewProps) {
@@ -35,9 +35,12 @@ export function PhaseView({ state, matchId, lastVoteAck, onVote }: PhaseViewProp
     );
   }
 
+  let label = "投票開始をお待ちください";
+  if (state.progress?.kind === "lastAnswered") label = "ラスト1答・発表済み";
+  if (state.phase === "decision") label = "勝敗確認中";
   return (
     <div className="phase-view">
-      <p className="phase-label">投票開始をお待ちください</p>
+      <p className="phase-label">{label}</p>
       <p className="match-context">
         🔴 {state.teams.red.name} vs 🔵 {state.teams.blue.name}
       </p>

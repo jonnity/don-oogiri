@@ -13,7 +13,12 @@ export async function createMatch(
     const body = await res.text();
     throw new Error(`試合の作成に失敗しました (${res.status}): ${body}`);
   }
-  return res.json();
+  const result = await res.json() as CreateMatchResponse;
+  if (typeof result?.matchId !== "string" || !result.matchId ||
+      typeof result.mcToken !== "string" || !result.mcToken) {
+    throw new Error("MCの操作権限を取得できません。接続先サーバーの版を確認してください");
+  }
+  return result;
 }
 
 export type ServerVersionStatus =

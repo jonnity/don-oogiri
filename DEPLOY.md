@@ -25,7 +25,9 @@ server・audience-uiは独自ドメイン（`jonnity.com`のサブドメイン�
 | `packages/audience-ui`（観客投票ページ） | Cloudflare Pages | 静的サイト。観客のスマホがQRから直接アクセスする |
 | `packages/mc-ui`（MC操作卓） | Tauriデスクトップアプリ（会場PCにインストール） | Phase 3のゴール通り、会場PC1台にインストールしたアプリで完結させる。動作確認だけならブラウザ版でも可（下記オプションA） |
 
-デプロイ順序は **server → audience-ui → mc-ui** 固定（自動デプロイも server → audience-ui の順。mc-ui はタグで別配布）。`audience-ui`のビルド時に`VITE_SERVER_URL`をビルド成果物へ焼き込む（`packages/audience-ui/src/serverUrl.ts`）ため、サーバのURLが先に確定していないとビルドし直しになる。
+自動デプロイは **server → audience-ui** の順。観客ページのビルド時に`VITE_SERVER_URL`を埋め込む。MCは`mc-ui-v*`タグによる別配布で、ドラフトReleaseを確認して手動公開する。
+
+**マージ前に切替時刻を決める。** 新サーバーが本番に出ると旧MCは進行できない。対応版MCのタグとRelease配布物を先に用意するか、試合の境目にマージして配布・切替の時間を確保する。進行中の試合に更新を重ねない。
 
 ## 自動デプロイ（GitHub Actions）
 
@@ -33,7 +35,8 @@ server・audience-uiは独自ドメイン（`jonnity.com`のサブドメイン�
 
 - 起動条件: main への push のうち、server・観客ページ（audience-ui）・engine・依存定義（ルートの package.json・pnpm-lock.yaml・pnpm-workspace.yaml）・この workflow 自身に変更があるとき。mc-ui やドキュメントだけの変更では起動しない。手動実行（workflow_dispatch）も可（main ブランチのみ。GitHub の Actions タブ → Deploy server and audience page → Run workflow）。
 - 流れ: 依存導入（`pnpm install --frozen-lockfile`）→ 型 → テスト → ビルド（`pnpm -r typecheck` → `pnpm test:run` → `pnpm build`）→ server deploy → 本番の版の確認 → 観客ページを本番サーバーURL入りでビルド → URL 焼き込み確認 → Pages deploy → 観客ページの疎通確認。途中で失敗するとそこで止まり、以降はデプロイしない。
-- 失敗時は Actions のログで落ちたステップを見る。認証エラー・権限不足は下記 Secrets とトークン権限を確認する。
+- 失敗時はActionsで停止したステップと本番の版を確認する。サーバーだけ更新済みの場合もある。認証エラー・権限不足なら下記Secretsとトークン権限を確認する。復旧後に対象コミットの先頭7文字と本番版を照合し、観客ページの疎通確認まで成功するのを待つ。
+- 再開前に会場PCを対応版MCに揃え、新セッションを作成してQRコードを配り直す。旧試合は閲覧専用とし、保存データの削除や強制リセットは行わない。
 
 ### Secrets の登録（ユーザー作業・マージ前に行う）
 
@@ -149,8 +152,8 @@ Windowsについては2026-08-13にWindows実機でこのビルドコマンド�
 
 1. MC操作卓に表示される接続先を確認する。認証済みの環境で`pnpm --filter @don-oogiri/server exec wrangler whoami`、`pnpm --filter @don-oogiri/server exec wrangler deployments list --json`を実行し、対象Workerの版ID・配信比率・時刻を配備したソースと照合する。サーバの版は`GET /`の`version`で判別できる（版を返さない場合のみ、この`deployments list`で照合する）。
 2. 検証用の新規試合を既定の3分で作成し、開発者ツールでWebSocketの受信データを確認する。初回と試合開始直後の両方で、画面側の補完前から`state.config.matchTimeLimitMs`が180000、`state.timeLimitElapsedMs`が0で、MC・投影ともに`3:00`と表示されることを確かめる。
-3. 片方のチームを執筆完了にし、数秒進めてから指名する。消費量が前進した分だけ増え、投票中に再接続しても同じ値が届くことを確認する。同じ試合の`GET /api/matches/:id`の値とも照合する。記録にはお題・氏名・試合IDを含めない。
-4. 消費量を配信しない旧Workerでは前進履歴を復元できない。配備担当が試合の境目で前進時間を積算するWorkerへ切り替え、配布済みのMCと更新版の両方で上記を再確認する。進行中の試合のリセットや保存データの削除は行わない。
+3. 開始後に両者が考えている間は残量が減り、指名で止まることを確認する。回答完了で前進させ、後攻を指名して投票する。思考と前進の消費量が積算され、投票中の再接続でも同じ値が届くことを`GET /api/matches/:id`と照合する。記録にはお題・氏名・試合ID・操作用トークンを含めない。
+4. 作成端末で再読込後も操作でき、投影・観客には操作権限がないことを確認する。時間切れ・端到達のラスト1答、集計後のMC確定と延長の中央越えによる自動勝利を新規試合で実演する。
 
 ## 5. Phase 6後半: DOC統合検討
 
