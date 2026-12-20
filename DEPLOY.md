@@ -2,6 +2,8 @@
 
 `don-oogiri-spec.md` 5章 Phase 6（実戦投入 → DOC統合検討）に対応する、実際に会場でこのツールを動かすための手順。身内リハ・イベント本番のいずれもこの手順で立てたインフラ上で行う想定。
 
+server と観客投票ページは main へのマージで自動デプロイされる（下記「自動デプロイ（GitHub Actions）」）。手動デプロイは緊急時の手順として残してある。
+
 ## 現在の本番URL
 
 server・audience-uiは独自ドメイン（`jonnity.com`のサブドメイン、Cloudflareゾーン）配下にカスタムドメインを割り当て済み（2026-08-16）。
@@ -23,9 +25,40 @@ server・audience-uiは独自ドメイン（`jonnity.com`のサブドメイン�
 | `packages/audience-ui`（観客投票ページ） | Cloudflare Pages | 静的サイト。観客のスマホがQRから直接アクセスする |
 | `packages/mc-ui`（MC操作卓） | Tauriデスクトップアプリ（会場PCにインストール） | Phase 3のゴール通り、会場PC1台にインストールしたアプリで完結させる。動作確認だけならブラウザ版でも可（下記オプションA） |
 
-デプロイ順序は **server → audience-ui → mc-ui** 固定。`audience-ui`のビルド時に`VITE_SERVER_URL`をビルド成果物へ焼き込む（`packages/audience-ui/src/serverUrl.ts`）ため、サーバのURLが先に確定していないとビルドし直しになる。
+デプロイ順序は **server → audience-ui → mc-ui** 固定（自動デプロイも server → audience-ui の順。mc-ui はタグで別配布）。`audience-ui`のビルド時に`VITE_SERVER_URL`をビルド成果物へ焼き込む（`packages/audience-ui/src/serverUrl.ts`）ため、サーバのURLが先に確定していないとビルドし直しになる。
 
-## 前提: Cloudflareへのログイン
+## 自動デプロイ（GitHub Actions）
+
+`.github/workflows/deploy.yml`（Deploy server and audience page）が、server → 観客投票ページの順にデプロイする。
+
+- 起動条件: main への push のうち、server・観客ページ（audience-ui）・engine・依存定義（ルートの package.json・pnpm-lock.yaml・pnpm-workspace.yaml）・この workflow 自身に変更があるとき。mc-ui やドキュメントだけの変更では起動しない。手動実行（workflow_dispatch）も可（main ブランチのみ。GitHub の Actions タブ → Deploy server and audience page → Run workflow）。
+- 流れ: 依存導入（`pnpm install --frozen-lockfile`）→ 型 → テスト → ビルド（`pnpm -r typecheck` → `pnpm test:run` → `pnpm build`）→ server deploy → 本番の版の確認 → 観客ページを本番サーバーURL入りでビルド → URL 焼き込み確認 → Pages deploy → 観客ページの疎通確認。途中で失敗するとそこで止まり、以降はデプロイしない。
+- 失敗時は Actions のログで落ちたステップを見る。認証エラー・権限不足は下記 Secrets とトークン権限を確認する。
+
+### Secrets の登録（ユーザー作業・マージ前に行う）
+
+1. GitHub のリポジトリ → Settings → Secrets and variables → Actions → New repository secret。
+2. `CLOUDFLARE_API_TOKEN`: 他プロジェクトで使っている既存の Cloudflare API トークンと同じ値を登録する（新規作成しない。値をチャットや Issue に貼らない）。
+3. `CLOUDFLARE_ACCOUNT_ID`: Cloudflare ダッシュボード（Workers & Pages の概要画面右側など）に出るアカウント ID を登録する。
+4. 流用するトークンに次の権限があることを、ダッシュボードの API Tokens 画面で確認する: Account → Workers Scripts → Edit、Account → Cloudflare Pages → Edit、Zone（jonnity.com）→ Workers Routes → Edit（`wrangler.toml` のカスタムドメイン設定を deploy 時に同期するため）。対象アカウントに don-oogiri のアカウントが含まれていること。
+
+### 本番の版の確かめ方
+
+サーバーは `GET /` の `version` に、デプロイしたコミットIDの先頭7文字を返す（MC 操作卓の接続設定画面の「接続先サーバーの版」にも出る）。正常なときの `version` は「server 等の対象を最後に変えた main のコミット」の先頭7文字と一致する:
+
+```bash
+git fetch origin
+git log -1 --first-parent --format=%H origin/main -- 'packages/server/**' 'packages/audience-ui/**' 'packages/engine/**' 'package.json' 'pnpm-lock.yaml' 'pnpm-workspace.yaml' '.github/workflows/deploy.yml' | cut -c1-7
+```
+
+- 手動実行や緊急時の手動デプロイの後は、その時点の main 先頭（手動なら手元の HEAD）の7桁になり、上のコマンドより新しいコミットを指すことがある。その場合は Actions の最新の成功実行のコミットと照合する。
+- 版を返さない旧サーバーや `wrangler dev` では `version` が無い／null になり、MC では「不明（版を返さないサーバー）」と出る。
+
+## 緊急時の手動デプロイ
+
+自動デプロイが使えないときだけ、以下の1・2の手順で手動デプロイする。
+
+### 前提: Cloudflareへのログイン
 
 ```bash
 pnpm --filter @don-oogiri/server exec wrangler login
@@ -33,18 +66,22 @@ pnpm --filter @don-oogiri/server exec wrangler login
 
 ブラウザでのOAuth承認が必要なため、ユーザー自身が実行すること。ログイン後、以降の`wrangler`コマンドはこのマシンから叩ける（完了済み）。
 
-## 1. サーバ（Cloudflare Workers + Durable Objects）
+### 1. サーバ（Cloudflare Workers + Durable Objects）
 
 ```bash
-pnpm --filter @don-oogiri/server run deploy
+SERVER_VERSION=$(git rev-parse HEAD | cut -c1-7) pnpm --filter @don-oogiri/server run deploy
 ```
 
+- 最新の main を取得した、未コミット変更の無い状態で実行する（版はコミットIDなので、手元の変更は版に表れない）。
+- `SERVER_VERSION` を付けずに実行するとスクリプトがエラーで止まる（デプロイはされない）。
+- サーバーは必ず上の `run deploy` でデプロイする。wrangler を直接呼ぶと版が消え、MC で「不明」になる。
+
 - `wrangler.toml`の設定（`new_sqlite_classes = ["MatchRoom"]`）によりDurable ObjectsはSQLiteバックエンドで作成される。無料プランでも利用可能な形式。
-- 追加のシークレットや環境変数は不要（`Env`は`MATCH_ROOM`バインディングのみ）。
+- シークレットは不要。`SERVER_VERSION`は上のコマンドの環境変数で渡し、deployスクリプトが`--var`で注入する（`wrangler.toml`には書かない）。
 - デプロイ完了時に表示される`https://don-oogiri-server.<your-subdomain>.workers.dev`を控える。以降これを`<SERVER_URL>`と呼ぶ（現在の値は上記「現在の本番URL」参照）。
 - カスタムドメインを使う場合は`wrangler.toml`に`[[routes]]`を追加するか、Cloudflareダッシュボードの当該Workerの「Triggers」からドメインを割り当てる（本手順では省略、workers.devの既定URLで十分機能する）。
 
-## 2. 観客投票ページ（Cloudflare Pages）
+### 2. 観客投票ページ（Cloudflare Pages）
 
 ```bash
 VITE_SERVER_URL=<SERVER_URL> pnpm --filter @don-oogiri/audience-ui run build
@@ -102,7 +139,7 @@ Windowsについては2026-08-13にWindows実機でこのビルドコマンド�
 
 ## 4. イベント当日チェックリスト
 
-1. サーバが応答するか確認: `curl <SERVER_URL>/`（`{"name":"don-oogiri-server","status":"ok",...}`が返ればOK）
+1. サーバが応答するか確認: `curl <SERVER_URL>/`（`{"name":"don-oogiri-server","status":"ok",...}`が返ればOK）。`version`が「自動デプロイ」節の「本番の版の確かめ方」の結果と一致することも確かめる（手動実行・緊急時デプロイ後の例外もその節に記載）。MC操作卓の接続設定画面の「接続先サーバーの版」でも確かめられる
 2. MC操作卓の接続設定で`<SERVER_URL>`・`<AUDIENCE_URL>`が正しく設定されているか確認
 3. 試合を1件作成し、投影画面のQRコードをスマホで読み取って観客投票ページに到達できるか確認（会場のWi-Fi/回線でのテスト必須。`don-oogiri-spec.md` 6章の「会場回線」リスクに対応）
 4. リハーサルでは`SET_SPEED_MULTIPLIER`（Phase 5で実装済み）で前進速度を早送りし、フロー全体を素早く通しで確認する
@@ -110,7 +147,7 @@ Windowsについては2026-08-13にWindows実機でこのビルドコマンド�
 
 ### 残り時間の配信確認
 
-1. MC操作卓に表示される接続先を確認する。認証済みの環境で`pnpm --filter @don-oogiri/server exec wrangler whoami`、`pnpm --filter @don-oogiri/server exec wrangler deployments list --json`を実行し、対象Workerの版ID・配信比率・時刻を配備したソースと照合する。ヘルスチェックだけでは版を判別できない。
+1. MC操作卓に表示される接続先を確認する。認証済みの環境で`pnpm --filter @don-oogiri/server exec wrangler whoami`、`pnpm --filter @don-oogiri/server exec wrangler deployments list --json`を実行し、対象Workerの版ID・配信比率・時刻を配備したソースと照合する。サーバの版は`GET /`の`version`で判別できる（版を返さない場合のみ、この`deployments list`で照合する）。
 2. 検証用の新規試合を既定の3分で作成し、開発者ツールでWebSocketの受信データを確認する。初回と試合開始直後の両方で、画面側の補完前から`state.config.matchTimeLimitMs`が180000、`state.timeLimitElapsedMs`が0で、MC・投影ともに`3:00`と表示されることを確かめる。
 3. 片方のチームを執筆完了にし、数秒進めてから指名する。消費量が前進した分だけ増え、投票中に再接続しても同じ値が届くことを確認する。同じ試合の`GET /api/matches/:id`の値とも照合する。記録にはお題・氏名・試合IDを含めない。
 4. 消費量を配信しない旧Workerでは前進履歴を復元できない。配備担当が試合の境目で前進時間を積算するWorkerへ切り替え、配布済みのMCと更新版の両方で上記を再確認する。進行中の試合のリセットや保存データの削除は行わない。

@@ -24,3 +24,12 @@ export type ServerMessage =
 
 /** クライアント→サーバ。 */
 export type ClientMessage = { type: "event"; event: MatchEvent };
+
+/** `GET /` のヘルスチェック応答。versionは版を返さない旧サーバーでは存在しない。 */
+export interface ServerInfoResponse {
+  name: string;
+  status: "ok";
+  /** デプロイ時に埋め込んだコミット短縮ID（先頭7文字）。版を付けずに動かしている場合（wrangler dev 等）はnull。 */
+  version?: string | null;
+  endpoints: string[];
+}

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ServerVersionLine, useServerVersion } from "./ServerVersionLine.js";
 
 interface ConnectionSettingsProps {
   initialServerUrl: string;
@@ -20,6 +21,8 @@ export function ConnectionSettings({
 }: ConnectionSettingsProps) {
   const [serverUrl, setServerUrl] = useState(initialServerUrl);
   const [audienceBaseUrl, setAudienceBaseUrl] = useState(initialAudienceBaseUrl);
+  // 版は保存済みのURLに対して問い合わせる（編集中の未保存URLには入力のたびに飛ばさない）
+  const serverVersion = useServerVersion(initialServerUrl);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -42,6 +45,7 @@ export function ConnectionSettings({
           onChange={(e) => setServerUrl(e.target.value)}
         />
       </label>
+      <ServerVersionLine status={serverVersion} />
       <label>
         観客投票ページURL
         <input
