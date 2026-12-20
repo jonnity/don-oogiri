@@ -75,7 +75,7 @@ MC操作卓のネイティブウィンドウから「投影画面を開く」ボ
   - **前進速度のライブ調整・リハーサル早送り**: `config.centerToEdgeMs`は変更せず、`speedMultiplier`倍率を`SET_SPEED_MULTIPLIER`で切り替える単一の仕組みで両方をカバーする。advancing中に倍率を変更した場合は現在位置を基準にstartPosition/startTimeを引き継ぎ直し、位置の巻き戻り・急なジャンプを防ぐ。
   - **マーカー位置の手動補正（トラブルリカバリ）**: `CORRECT_MARKER_POSITION`イベント。advancing/frozen中のみ有効（idle中は常に中央固定なので対象外）。advancing中に端(0/laneLength)へ補正すると、そのままcheckArrivalにより試合が確定する（MCが「到達とみなす」ための意図的なショートカット）。
   - **試合リセット**: `RESET_MATCH`イベント。チーム名・メンバー・お題・パラメータ・速度倍率・QR表示設定は維持したまま、進行状態（フェーズ・マーカー・投票集計・次走者インデックス）だけをsetup直後に戻す。ただし`votingRoundId`はリセットしない（DO側の観客投票dedupが直前のラウンドを覚えているため、0に戻すと直前投票者が二重投票できてしまう）。
-- **Phase 6（実戦投入 → DOC統合検討）**: `don-oogiri-spec.md` 5章のPhase6項目に着手。具体的なデプロイ手順（Cloudflare Workers/Pages、Tauriのmac/windowsビルド、GitHub Actionsでのクロスビルド）は[`DEPLOY.md`](./DEPLOY.md)にまとめた。DOC統合の要否は本番投入後に評価する（未着手）。
+- **Phase 6（実戦投入 → DOC統合検討）**: `don-oogiri-spec.md` 5章のPhase6項目に着手。具体的なデプロイ手順（Cloudflare Workers/Pages、Tauriのmac/windowsビルド、GitHub Actionsでのクロスビルド）は[`DEPLOY.md`](./DEPLOY.md)にまとめた。server・観客投票ページはmainへのマージで自動デプロイされる（GitHub Actions、詳細は`DEPLOY.md`）。DOC統合の要否は本番投入後に評価する（未着手）。
 - **リハ運用フィードバック反映**: 実戦リハーサルでの気づきを受けた改善。
   - 回答テキスト入力（任意機能）を廃止し、口頭発表が基本という運用方針を徹底。
   - 阻止する側の前進停止（指名）と投票開始を1アクションに統合。旧仕様は`NOMINATE`(前進停止のみ)→`ANSWER_DONE`(投票開始)の2イベントに分かれていたが、両者の間にワンクッション挟む必要はなく操作的には同時でよいと判断し、`ANSWER_DONE`イベントを廃止して`NOMINATE`が前進停止・マーカー凍結・投票開始（`audienceVotes`リセット・`votingRoundId`加算・`currentAnswerer`更新）を一括で行うようにした。

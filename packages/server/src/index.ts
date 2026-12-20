@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import type { ServerInfoResponse } from "@don-oogiri/engine";
 import type { Env } from "./env.js";
 
 export { MatchRoom } from "./matchRoom.js";
@@ -8,18 +9,20 @@ const app = new Hono<{ Bindings: Env }>();
 
 app.use("*", cors());
 
-app.get("/", (c) =>
-  c.json({
+app.get("/", (c) => {
+  const info: ServerInfoResponse = {
     name: "don-oogiri-server",
     status: "ok",
+    version: c.env.SERVER_VERSION || null,
     endpoints: [
       "POST /api/matches",
       "GET /api/matches/:id",
       "POST /api/matches/:id/events",
       "GET /api/matches/:id/ws",
     ],
-  }),
-);
+  };
+  return c.json(info);
+});
 
 function stubFor(env: Env, matchId: string) {
   const id = env.MATCH_ROOM.idFromString(matchId);

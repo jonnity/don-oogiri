@@ -1,0 +1,101 @@
+name: Deploy server and audience page
+
+on:
+  push:
+    branches: [main]
+    # この一覧は DEPLOY.md の「本番の版の確かめ方」の git log コマンドと同じにする
+    # （packages/server/test/deploy-config.test.mjs で一致を照合している。変えるときは両方）
+    paths:
+      - "packages/server/**"
+      - "packages/audience-ui/**"
+      - "packages/engine/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+# 本番は1つなので同時に2本走らせない。デプロイ途中で止めると server と観客ページの版がずれるため取り消さない
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    # 手動実行で main 以外のブランチを選ばれても本番に出さない
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SERVER_URL: https://don-api.jonnity.com
+      AUDIENCE_URL: https://don-vote.jonnity.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # gate と同じ順（型 → テスト → ビルド）。どれかが落ちたら以降のデプロイは走らない
+      - name: Typecheck
+        run: pnpm -r typecheck
+
+      - name: Test
+        run: pnpm test:run
+
+      - name: Build
+        run: pnpm build
+
+      # 版はコミットIDの先頭7文字に固定する（手動手順の `git rev-parse HEAD | cut -c1-7` と同じ桁数）
+      - name: Compute server version
+        run: echo "SERVER_VERSION=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      # 手動手順と同じ deploy スクリプトを使う。SERVER_VERSION が無いとスクリプトが失敗し、版の無いサーバーは出ない
+      - name: Deploy server (Workers)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm --filter @don-oogiri/server run deploy
+
+      - name: Verify server version
+        run: |
+          for i in 1 2 3 4 5 6; do
+            got=$(curl -fsS "$SERVER_URL/" | jq -r '.version // empty' || true)
+            echo "attempt $i: version=$got expected=$SERVER_VERSION"
+            if [ "$got" = "$SERVER_VERSION" ]; then exit 0; fi
+            sleep 10
+          done
+          echo "本番サーバーの版が今回のコミットと一致しません" >&2
+          exit 1
+
+      - name: Build audience page with production server URL
+        run: VITE_SERVER_URL="$SERVER_URL" pnpm --filter @don-oogiri/audience-ui run build
+
+      - name: Check server URL is baked into audience page
+        run: grep -l "$SERVER_URL" packages/audience-ui/dist/assets/*.js
+
+      - name: Deploy audience page (Pages)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm --filter @don-oogiri/server exec wrangler pages deploy ../audience-ui/dist --project-name=don-oogiri-audience --branch=main --commit-hash="$GITHUB_SHA" --commit-dirty=true
+
+      - name: Verify audience page
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS -o /dev/null "$AUDIENCE_URL/"; then exit 0; fi
+            sleep 10
+          done
+          echo "観客ページが 200 を返しません" >&2
+          exit 1
