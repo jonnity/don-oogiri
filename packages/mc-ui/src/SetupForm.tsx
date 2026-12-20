@@ -5,6 +5,7 @@ import {
   resolveParticipantRoster,
   setLastMatchConfig,
   setParticipantRoster,
+  toMatchTimeLimitMs,
 } from "./settings.js";
 
 interface SetupFormProps {
@@ -81,11 +82,13 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
       alert(`各チーム${teamSize}人のメンバー名をすべて入力してください`);
       return;
     }
-    if (edgeToEdgeSeconds <= 0) {
+    const centerToEdgeMs = (edgeToEdgeSeconds * 1000) / 2;
+    if (!Number.isFinite(centerToEdgeMs) || centerToEdgeMs <= 0) {
       alert("到達時間は1秒以上で入力してください");
       return;
     }
-    if (timeLimitEnabled && matchTimeLimitMinutes <= 0) {
+    const matchTimeLimitMs = timeLimitEnabled ? toMatchTimeLimitMs(matchTimeLimitMinutes) : null;
+    if (timeLimitEnabled && matchTimeLimitMs === null) {
       alert("制限時間は1分以上で入力してください");
       return;
     }
@@ -93,8 +96,8 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
     onCreate({
       config: {
         laneLength: LANE_LENGTH,
-        centerToEdgeMs: (edgeToEdgeSeconds * 1000) / 2,
-        matchTimeLimitMs: timeLimitEnabled ? matchTimeLimitMinutes * 60 * 1000 : null,
+        centerToEdgeMs,
+        matchTimeLimitMs,
       },
       red: { name: "赤", members: redMembers },
       blue: { name: "青", members: blueMembers },

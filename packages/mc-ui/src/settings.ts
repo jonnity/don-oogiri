@@ -113,14 +113,21 @@ export interface LastMatchConfig {
   matchTimeLimitMinutes: number;
 }
 
+/** JSON化で非有限数がnull（制限なし）になる前に、変換後の値まで確かめる。 */
+export function toMatchTimeLimitMs(minutes: number): number | null {
+  const ms = minutes * 60 * 1000;
+  return Number.isFinite(minutes) && Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
 function isLastMatchConfig(value: unknown): value is LastMatchConfig {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
-    typeof v.teamSize === "number" &&
-    typeof v.edgeToEdgeSeconds === "number" &&
+    Number.isFinite(v.teamSize) &&
+    Number.isFinite(v.edgeToEdgeSeconds) &&
     typeof v.timeLimitEnabled === "boolean" &&
-    typeof v.matchTimeLimitMinutes === "number"
+    typeof v.matchTimeLimitMinutes === "number" && Number.isFinite(v.matchTimeLimitMinutes) &&
+    (!v.timeLimitEnabled || toMatchTimeLimitMs(v.matchTimeLimitMinutes) !== null)
   );
 }
 

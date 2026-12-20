@@ -28,6 +28,12 @@ function advanceSpeed(config: MatchConfig, speedMultiplier: number): number {
   return (config.laneLength / 2 / config.centerToEdgeMs) * speedMultiplier;
 }
 
+function validateLimit(limit: unknown): asserts limit is number | null {
+  if (limit !== null && (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0)) {
+    throw new IllegalTransitionError("matchTimeLimitMs must be positive or null");
+  }
+}
+
 export function createMatch(
   config: MatchConfig,
   red: CreateTeamInput,
@@ -39,11 +45,7 @@ export function createMatch(
       "laneLength and centerToEdgeMs must be positive",
     );
   }
-  if (config.matchTimeLimitMs !== null && config.matchTimeLimitMs <= 0) {
-    throw new IllegalTransitionError(
-      "matchTimeLimitMs must be positive or null",
-    );
-  }
+  validateLimit(config.matchTimeLimitMs);
   for (const team of [red, blue]) {
     if (team.members.length < MIN_TEAM_SIZE || team.members.length > MAX_TEAM_SIZE) {
       throw new IllegalTransitionError(
@@ -124,19 +126,87 @@ export function checkArrival(state: MatchState, now: number): MatchState {
   return state;
 }
 
+type TimerSource = Pick<MatchState, "phase" | "movement"> & {
+  config: { matchTimeLimitMs?: unknown };
+  timeLimitElapsedMs?: unknown;
+};
+
+/** 旧配信で累積がなくても、まだ一度も前進していない開始状態だけは消費量が確定する。 */
+export function readTimerBudget(state: TimerSource, now: number) {
+  const { movement, phase } = state;
+  const limit = state.config.matchTimeLimitMs;
+  validateLimit(limit);
+  let elapsed = state.timeLimitElapsedMs;
+  if (
+    elapsed === undefined &&
+    movement.status === "idle" &&
+    (phase === "setup" || phase === "initial_writing")
+  ) {
+    elapsed = 0;
+  }
+  if (typeof elapsed !== "number" || !Number.isFinite(elapsed) || elapsed < 0) {
+    throw new IllegalTransitionError("invalid timeLimitElapsedMs");
+  }
+
+  let consumedMs = elapsed;
+  if (movement.status === "advancing") {
+    if (!Number.isFinite(now) || !Number.isFinite(movement.startTime)) {
+      throw new IllegalTransitionError("invalid advancing time");
+    }
+    const segment = now - movement.startTime;
+    consumedMs += Math.max(0, segment);
+    if (!Number.isFinite(segment) || !Number.isFinite(consumedMs)) {
+      throw new IllegalTransitionError("invalid elapsed time");
+    }
+  } else if (movement.status !== "idle" && movement.status !== "frozen") {
+    throw new IllegalTransitionError("invalid movement status");
+  }
+  return { matchTimeLimitMs: limit, timeLimitElapsedMs: elapsed, consumedMs };
+}
+
+/**
+ * 表示専用の残量。「オフ（制限時間なし）」と「不明（値が無く、正しい累積が分からない）」を
+ * 区別して持つ。不明は null（オフ）や 0・満額に潰さず、表示側はタイマーを出さない。
+ * サーバーの判定には使わない（判定は readTimerBudget / matchTimeLimitRemainingMs の厳密な経路）。
+ */
+export type TimerDisplay =
+  | { kind: "off" }
+  | { kind: "unknown" }
+  | { kind: "known"; remainingMs: number };
+
+/**
+ * クライアント表示用。壊れた値（非有限・負・型違い）は従来どおり例外で拒否するが、
+ * 「値が無い」場合は拒否せず次のとおり扱う。
+ * - 制限なし（limit === null）: elapsed を検査せず off。
+ * - elapsed 欠落かつ開始前（setup / initial_writing の idle）: 0 と確定。
+ * - elapsed 欠落かつ前進開始後: 累積が不明のため unknown。
+ */
+export function readTimerDisplay(state: TimerSource, now: number): TimerDisplay {
+  const limit = state.config.matchTimeLimitMs;
+  validateLimit(limit);
+  if (limit === null) return { kind: "off" };
+  if (
+    state.timeLimitElapsedMs === undefined &&
+    !(
+      state.movement.status === "idle" &&
+      (state.phase === "setup" || state.phase === "initial_writing")
+    )
+  ) {
+    return { kind: "unknown" };
+  }
+  const { consumedMs } = readTimerBudget(state, now);
+  return { kind: "known", remainingMs: Math.max(0, limit - consumedMs) };
+}
+
 /**
  * 試合全体の制限時間の残り(ms)。制限時間なしならnull。marker が advancing だった実時間のみを
  * 消費するため（回答中/投票中の時間稼ぎは圧迫しない）、advancing中はnowにつれて減っていき、
  * それ以外（idle/frozen、あるいは未開始）は静的な値を返す。0未満にはならない。
  */
 export function matchTimeLimitRemainingMs(state: MatchState, now: number): number | null {
-  const limit = state.config.matchTimeLimitMs;
+  const { matchTimeLimitMs: limit, consumedMs } = readTimerBudget(state, now);
   if (limit === null) return null;
-  const liveSegment =
-    state.movement.status === "advancing"
-      ? Math.max(0, now - state.movement.startTime)
-      : 0;
-  return Math.max(0, limit - state.timeLimitElapsedMs - liveSegment);
+  return Math.max(0, limit - consumedMs);
 }
 
 /**
@@ -147,8 +217,7 @@ export function matchTimeLimitRemainingMs(state: MatchState, now: number): numbe
  * （＝制限時間が水増しされる）。
  */
 function foldAdvancingTime(state: MatchState, now: number): number {
-  if (state.movement.status !== "advancing") return state.timeLimitElapsedMs;
-  return state.timeLimitElapsedMs + Math.max(0, now - state.movement.startTime);
+  return readTimerBudget(state, now).consumedMs;
 }
 
 /**

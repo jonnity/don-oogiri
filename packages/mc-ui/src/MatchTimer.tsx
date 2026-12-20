@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { matchTimeLimitRemainingMs, type MatchState } from "@don-oogiri/engine";
+import { readTimerDisplay, type MatchState } from "@don-oogiri/engine";
 
 interface MatchTimerProps {
   state: MatchState;
@@ -24,7 +24,6 @@ function formatMs(ms: number): string {
  * エンジン側の判定ロジックはmaybeFinishByTimeLimit参照）は「延長中」を表示する。
  */
 export function MatchTimer({ state, clockOffset }: MatchTimerProps) {
-  const timeLimitMs = state.config.matchTimeLimitMs;
   const isAdvancing = state.movement.status === "advancing";
   const [now, setNow] = useState(() => Date.now() + clockOffset);
 
@@ -36,15 +35,16 @@ export function MatchTimer({ state, clockOffset }: MatchTimerProps) {
     return () => clearInterval(id);
   }, [isAdvancing, clockOffset, state.phase]);
 
-  if (timeLimitMs === null) return null;
+  // オフ（off）も残量不明（unknown）も欄を出さない。不明を NaN・0・満額で表示しない。
+  const display = readTimerDisplay(state, now);
+  if (display.kind !== "known") return null;
+  const { remainingMs } = display;
 
   if (state.phase === "finished") {
     if (state.matchEndReason !== "time_limit") return null;
     return <p className="match-timer match-timer--expired">{formatMs(0)}</p>;
   }
 
-  // configで制限時間ありと確認済みのため、この時点でnullになることはない。
-  const remainingMs = matchTimeLimitRemainingMs(state, now)!;
   const isOvertime = remainingMs <= 0;
   const isUrgent = !isOvertime && remainingMs <= URGENT_THRESHOLD_MS;
   const className = [
