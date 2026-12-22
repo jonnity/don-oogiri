@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { CreateMatchRequest } from "@don-oogiri/engine";
+import { createMatch as createLocalMatch, toAudienceDisplay, type MatchSetup } from "@don-oogiri/engine";
 import { AudienceLink } from "./AudienceLink.js";
 import { createMatch } from "./api.js";
 import { ConnectionSettings } from "./ConnectionSettings.js";
@@ -21,7 +21,7 @@ import {
   setStoredMatchId,
 } from "./settings.js";
 import { SetupForm } from "./SetupForm.js";
-import { useMatchSocket } from "./useMatchSocket.js";
+import { useLocalMatch } from "./useLocalMatch.js";
 
 export function App() {
   const [serverUrl, setServerUrlState] = useState<string | null>(() => resolveServerUrl());
@@ -38,13 +38,16 @@ export function App() {
   const key = serverUrl && matchId ? mcKey(serverUrl, matchId) : null;
   const stored = key && readMcToken(key);
   const mcToken = created?.key === key ? created.token : stored;
-  const { state, clockOffset, status, lastError, sendEvent, denied } = useMatchSocket(
-    serverUrl ?? "",
-    serverUrl ? matchId : null,
-    mcToken,
+  const { controller, clock, status, error, denied, waiting, setPending } = useLocalMatch(
+    serverUrl ?? "", serverUrl ? matchId : null, mcToken,
   );
-  const canOperate = !denied && !!mcToken && state?.schemaVersion === 2 && status === "open";
-  const showSetupForm = !matchId || isSettingUpNewMatch;
+  const { state, room, dispatch: sendEvent } = controller;
+  const lastError = controller.lastError ?? error;
+  const authorized = !!mcToken && !denied;
+  const canOperate = authorized && !!state;
+  const roomReady = authorized && status === "open" && !!room;
+  const rebuilding = matchId && authorized && !state && !waiting;
+  const showSetupForm = !matchId || rebuilding || (isSettingUpNewMatch && canOperate);
 
   function handleSaveSettings(newServerUrl: string, newAudienceBaseUrl: string) {
     setServerUrl(newServerUrl);
@@ -54,15 +57,17 @@ export function App() {
     setShowSettings(false);
   }
 
-  async function handleCreate(req: CreateMatchRequest) {
+  async function handleCreate(req: MatchSetup) {
     if (!serverUrl || !audienceBaseUrl) return;
     setIsCreating(true);
     setCreateError(null);
     try {
-      const res = await createMatch(serverUrl, req);
+      const local = createLocalMatch(req.config, req.red, req.blue, req.topic);
+      const res = await createMatch(serverUrl, { display: toAudienceDisplay(local) });
       const newKey = mcKey(serverUrl, res.matchId);
       storeMcToken(newKey, res.mcToken);
       setCreated({ key: newKey, token: res.mcToken });
+      setPending({ baseUrl: serverUrl, matchId: res.matchId, state: local });
       setMatchId(res.matchId);
       setStoredMatchId(res.matchId);
       // 試合作成のたびに毎回手動で開かせるのは運用上の手間なので、既定で自動的に開く
@@ -89,14 +94,20 @@ export function App() {
     setIsSettingUpNewMatch(true);
   }
 
-  /** SetupForm送信時。matchId既存時（次の試合）はNEW_MATCHイベントを既存セッションへ送るだけで、新規作成APIは呼ばない。 */
-  function handleSetupSubmit(req: CreateMatchRequest) {
-    if (matchId) {
+  function handleSetupSubmit(req: MatchSetup) {
+    setCreateError(null);
+    if (!matchId) {
+      void handleCreate(req);
+    } else if (canOperate) {
       sendEvent({ type: "NEW_MATCH", ...req });
-      setIsSettingUpNewMatch(false);
-      return;
+      if (!controller.lastError) setIsSettingUpNewMatch(false);
+    } else if (roomReady) {
+      try {
+        controller.create(req);
+      } catch (err) {
+        setCreateError(err instanceof Error ? err.message : "試合を作り直せませんでした");
+      }
     }
-    void handleCreate(req);
   }
 
   /**
@@ -115,6 +126,8 @@ export function App() {
     if (key) storeMcToken(key, null);
     if (created) storeMcToken(created.key, null);
     setCreated(null);
+    setPending(null);
+    setCreateError(null);
     clearStoredMatchId();
     setMatchId(null);
     setIsSettingUpNewMatch(false);
@@ -162,11 +175,14 @@ export function App() {
         )}
       </header>
 
+      {rebuilding && (
+        <p>試合の進行は保存されません。再起動・再読み込みで進行は消えます。チーム・お題を入力して試合を作り直してください（QRコードはそのまま使えます）</p>
+      )}
       {showSetupForm && (
         <SetupForm
           onCreate={handleSetupSubmit}
-          isSubmitting={isCreating || (!!matchId && !canOperate)}
-          onCancel={matchId ? () => setIsSettingUpNewMatch(false) : undefined}
+          isSubmitting={isCreating || (!!rebuilding && !roomReady)}
+          onCancel={isSettingUpNewMatch ? () => setIsSettingUpNewMatch(false) : undefined}
         />
       )}
       {createError && <p className="error">{createError}</p>}
@@ -174,19 +190,20 @@ export function App() {
       {matchId && (
         <>
           {mcToken && !stored && <p className="error">操作権限を保存できません。再起動後は新しいセッションが必要です。</p>}
-          {state && (denied || !mcToken || state.schemaVersion !== 2) && (
-            <p className="error">閲覧専用です。旧試合または操作権限のない端末です。新規開始後にQRコードを配り直してください。</p>
+          {!authorized && (
+            <p className="error">操作権限がありません。「セッションを破棄して新規開始」から作り直してください</p>
           )}
-          {status === "closed" && <p className="error">切断されました。再接続を待っています。</p>}
-          {lastError && <p className="error">サーバーエラー: {lastError}</p>}
+          {!denied && status === "closed" && <p className="error">切断されました。再接続を待っています。</p>}
+          {lastError && <p className="error">{lastError}</p>}
           <AudienceLink matchId={matchId} audienceBaseUrl={audienceBaseUrl} />
-          {!showSetupForm &&
+          {!showSetupForm && authorized &&
             (state ? (
               <div className="app-layout">
                 <div className="app-layout__main">
-                  <MarkerBar state={state} clockOffset={clockOffset} />
-                  <MatchTimer state={state} clockOffset={clockOffset} />
-                  <MatchControls state={state} onSend={sendEvent} enabled={canOperate} error={lastError} />
+                  <MarkerBar state={state} clock={clock} />
+                  <MatchTimer state={state} clock={clock} />
+                  <MatchControls state={state} room={room} onSend={sendEvent} enabled={canOperate} error={lastError}
+                    onCloseVoting={controller.requestClose} closing={controller.closing} roomReady={roomReady} />
                 </div>
                 <div className="app-layout__side">
                   {canOperate && <OpsPanel state={state} onSend={sendEvent} />}

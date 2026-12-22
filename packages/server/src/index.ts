@@ -39,7 +39,7 @@ app.post("/api/matches", async (c) => {
     headers: { "content-type": "application/json" },
   });
   if (!res.ok) return res;
-  const { mcToken } = await res.json<{ mcToken: string }>(); // client fetches canonical state separately
+  const { mcToken } = await res.json<{ mcToken: string }>(); // client receives the voting room separately
   return c.json({ matchId: id.toString(), mcToken });
 });
 

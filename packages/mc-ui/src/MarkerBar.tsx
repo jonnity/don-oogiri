@@ -1,17 +1,18 @@
+import type { Clock } from "./matchClock.js";
 import { useEffect, useRef, useState } from "react";
 import { getMarkerPosition, nextArrivalTime, type MatchState, type TeamId } from "@don-oogiri/engine";
 
 interface MarkerBarProps {
   state: MatchState;
-  clockOffset: number;
+  clock: Clock;
 }
 
 /**
  * どんじゃんけん演出: 初回の回答完了の瞬間だけ「自陣の端から一気に伸びる」スナップで見せ、
- * advancing中はサーバ権威の位置（`getMarkerPosition`）を毎フレーム補間して滑らかに追従させる。
+ * advancing中はMC ローカルの位置（`getMarkerPosition`）を毎フレーム補間して滑らかに追従させる。
  */
-export function MarkerBar({ state, clockOffset }: MarkerBarProps) {
-  const [now, setNow] = useState(() => Date.now() + clockOffset);
+export function MarkerBar({ state, clock }: MarkerBarProps) {
+  const [now, setNow] = useState(() => clock());
   const [snapFrom, setSnapFrom] = useState<number | null>(null);
   const prevStatusRef = useRef(state.movement.status);
 
@@ -27,24 +28,18 @@ export function MarkerBar({ state, clockOffset }: MarkerBarProps) {
     return undefined;
   }, [state]);
 
-  // `now`はDate.now()を毎フレーム取り直さず、この時点のDate.now()を一度だけ基準点として
-  // 記録し、以降はperformance.now()（単調増加が保証される）の経過分だけ進める。
-  // Date.now()は壁時計なので、OSのクロック補正（WSL2のホスト時刻再同期など）で
-  // 一瞬巻き戻ることがあり、毎フレーム取り直すとマーカーが後退して見える原因になる。
-  // 念のためMath.maxで単調増加も強制し、他要因での後退も構造的に防ぐ。
+  // タイマーと同じ単調化した時計で補間し、時刻補正による後退を防ぐ。
   useEffect(() => {
-    const nowAnchor = Date.now() + clockOffset;
-    const perfAnchor = performance.now();
-    setNow((prev) => Math.max(prev, nowAnchor));
+    setNow(prev => Math.max(prev, clock()));
     if (state.movement.status !== "advancing") return undefined;
     let raf: number;
     const tick = () => {
-      setNow((prev) => Math.max(prev, nowAnchor + (performance.now() - perfAnchor)));
+      setNow((prev) => Math.max(prev, clock()));
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [state, clockOffset]);
+  }, [state, clock]);
 
   const renderPosition = snapFrom ?? getMarkerPosition(state, now);
   const percent = (renderPosition / state.config.laneLength) * 100;
@@ -118,7 +113,6 @@ export function describeStatus(state: MatchState, secondsToEdge: number | null =
   if (state.phase === "finished") return "試合終了";
   if (state.phase === "decision") return "勝敗確認中";
   const { progress } = state;
-  if (!progress) return "旧試合（閲覧専用）";
   if (state.phase === "voting") {
     if (progress.kind === "last") return "ラスト1答・投票中";
     if (progress.kind === "overtime") return "延長・投票中";

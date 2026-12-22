@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { allowedResults, laneLeader, currentWriters, type Result, type MatchEvent, type MatchState, type TeamId } from "@don-oogiri/engine";
+import { allowedResults, laneLeader, currentWriters, type Result, type MatchEvent, type MatchState, type RoomState, type TeamId } from "@don-oogiri/engine";
+import { OFFLINE_CLOSE_MESSAGE } from "./matchController.js";
 import { describeStatus } from "./MarkerBar.js";
 
 interface MatchControlsProps {
@@ -16,9 +17,9 @@ function phaseLabel(state: MatchState) {
   return describeStatus(state);
 }
 
-interface HotkeyAction {
+export interface HotkeyAction {
   label: string;
-  event: MatchEvent;
+  intent: { kind: "event"; event: MatchEvent } | { kind: "closeVoting" };
   keys: readonly string[];
   /** ボタン脇・凡例に表示する短いラベル。 */
   keyHint: string;
@@ -35,18 +36,20 @@ const TEXT_INPUT_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
  * どちらのチームか指定する必要がある操作（先答側の指名）は赤=左キー・青=右キー、
  * 指定不要な操作（試合開始・回答完了・後攻指名・投票締め切り）はいずれかの矢印キー。
  */
-function getHotkeyActions(state: MatchState): HotkeyAction[] {
-  const single = (label: string, event: MatchEvent) => [
-    { event, label, keys: ANY_ARROW_KEYS, keyHint: ANY_ARROW_HINT },
+export function getHotkeyActions(state: MatchState): HotkeyAction[] {
+  const single = (label: string, event: MatchEvent): HotkeyAction[] => [
+    { intent: { kind: "event", event }, label, keys: ANY_ARROW_KEYS, keyHint: ANY_ARROW_HINT },
   ];
   if (state.phase === "setup") return single("試合開始", { type: "START_MATCH" });
-  if (state.phase === "voting") return single("投票を締め切る", { type: "CLOSE_VOTING" });
+  if (state.phase === "voting") return [
+    { intent: { kind: "closeVoting" }, label: "投票を締め切る", keys: ANY_ARROW_KEYS, keyHint: ANY_ARROW_HINT },
+  ];
   switch (state.progress.kind) {
     case "thinking":
     case "lastChoose":
       return [
-        { label: "🔴 赤チーム 指名", event: { type: "NOMINATE_FIRST", team: "red" }, keys: ["ArrowLeft"], keyHint: "←" },
-        { label: "🔵 青チーム 指名", event: { type: "NOMINATE_FIRST", team: "blue" }, keys: ["ArrowRight"], keyHint: "→" },
+        { label: "🔴 赤チーム 指名", intent: { kind: "event", event: { type: "NOMINATE_FIRST", team: "red" } }, keys: ["ArrowLeft"], keyHint: "←" },
+        { label: "🔵 青チーム 指名", intent: { kind: "event", event: { type: "NOMINATE_FIRST", team: "blue" } }, keys: ["ArrowRight"], keyHint: "→" },
       ];
     case "presenting":
       return single(state.progress.expired ? "回答完了" : "回答完了（前進開始）", { type: "COMPLETE_FIRST_ANSWER" });
@@ -66,7 +69,7 @@ function getHotkeyActions(state: MatchState): HotkeyAction[] {
  * 観客投票を使わない場合の票数手入力(VoteForm)や運用ツール(OpsPanel)など、進行の主線から外れる・
  * 数値入力を伴う操作にはキーを割り当てない。
  */
-function useHotkeys(actions: HotkeyAction[], onSend: (event: MatchEvent) => void) {
+function useHotkeys(actions: HotkeyAction[], run: (action: HotkeyAction) => void) {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.repeat || e.isComposing || document.querySelector("dialog[open]")) return;
@@ -76,15 +79,19 @@ function useHotkeys(actions: HotkeyAction[], onSend: (event: MatchEvent) => void
       const action = actions.find((a) => a.keys.includes(e.key));
       if (!action) return;
       e.preventDefault();
-      onSend(action.event);
+      run(action);
     }
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [actions, onSend]);
+  }, [actions, run]);
 }
 
-export function MatchControls({ state, onSend, enabled, error }: MatchControlsProps & {
+export function MatchControls({ state, room, onSend, onCloseVoting, closing, roomReady, enabled, error }: MatchControlsProps & {
+  room: RoomState | null;
+  onCloseVoting: () => void;
+  closing: number | null;
+  roomReady: boolean;
   enabled: boolean;
   error: string | null;
 }) {
@@ -98,7 +105,13 @@ export function MatchControls({ state, onSend, enabled, error }: MatchControlsPr
     onSend(event);
   }
   useEffect(() => { lastSent.current = null; }, [error]);
-  useHotkeys(actions, send);
+  const closeDisabled = closing !== null || !roomReady;
+  function run({ intent }: HotkeyAction) {
+    if (intent.kind === "event") send(intent.event);
+    else if (!closeDisabled) onCloseVoting();
+  }
+  useHotkeys(actions, run);
+  const tally = room?.round?.id === state.votingRoundId ? room.round.tally : null;
 
   return (
     <div className="match-controls">
@@ -132,14 +145,20 @@ export function MatchControls({ state, onSend, enabled, error }: MatchControlsPr
       {enabled && state.progress.kind === "decision" && <DecisionReason state={state} />}
       <div className="actions">
         {state.phase === "voting" && enabled && (
-          <p className="audience-tally">
-            観客投票 現在の集計: 🔴 {state.audienceVotes.red} - 🔵 {state.audienceVotes.blue}
-          </p>
+          <>
+            {tally && <p className="audience-tally">観客投票 現在の集計: 🔴 {tally.red} - 🔵 {tally.blue}</p>}
+            {(!room || room.lastRoundId < state.votingRoundId) && (
+              <p>観客投票の受付を開始できていません（{roomReady ? "確認中" : "再接続待ち"}）。票数の手入力は使えます</p>
+            )}
+            {!roomReady && <p>{OFFLINE_CLOSE_MESSAGE}</p>}
+          </>
         )}
         {actions.map(action => (
           <button key={action.label} className={state.phase === "voting" ? "close-voting" : undefined}
-            onClick={e => { if (e.detail < 2) send(action.event); }}>
-            {action.label}<KeyHint action={action} />
+            disabled={action.intent.kind === "closeVoting" && closeDisabled}
+            onClick={e => { if (e.detail < 2) run(action); }}>
+            {action.intent.kind === "closeVoting" && closing !== null
+              ? "締め切り中…" : <>{action.label}<KeyHint action={action} /></>}
           </button>
         ))}
         {state.phase === "voting" && enabled && <VotingControls state={state} onSend={send} />}

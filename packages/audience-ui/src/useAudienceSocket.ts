@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { ClientMessage, MatchState, ServerMessage, TeamId } from "@don-oogiri/engine";
+import type { ClientMessage, RoomState, ServerMessage, TeamId } from "@don-oogiri/engine";
 
 export type ConnectionStatus = "connecting" | "open" | "closed";
 
@@ -12,8 +12,7 @@ const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 10_000;
 
 export interface AudienceSocket {
-  state: MatchState | null;
-  clockOffset: number;
+  room: RoomState | null;
   status: ConnectionStatus;
   lastVoteAck: VoteAck | null;
   sendVote: (team: TeamId) => void;
@@ -29,8 +28,7 @@ export function useAudienceSocket(
   matchId: string,
   voterId: string,
 ): AudienceSocket {
-  const [state, setState] = useState<MatchState | null>(null);
-  const [clockOffset, setClockOffset] = useState(0);
+  const [room, setRoom] = useState<RoomState | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [lastVoteAck, setLastVoteAck] = useState<VoteAck | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -73,9 +71,8 @@ export function useAudienceSocket(
       });
       ws.addEventListener("message", (event) => {
         const message: ServerMessage = JSON.parse(event.data as string);
-        if (message.type === "state") {
-          setState(message.state);
-          setClockOffset(message.serverTime - Date.now());
+        if (message.type === "room") {
+          setRoom(message.room);
         } else if (message.type === "vote_ack") {
           setLastVoteAck({ accepted: message.accepted, reason: message.reason });
         }
@@ -107,9 +104,9 @@ export function useAudienceSocket(
   function sendVote(team: TeamId): void {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const message: ClientMessage = { type: "event", event: { type: "AUDIENCE_VOTE_CAST", team } };
+    const message: ClientMessage = { type: "vote", team };
     ws.send(JSON.stringify(message));
   }
 
-  return { state, clockOffset, status, lastVoteAck, sendVote };
+  return { room, status, lastVoteAck, sendVote };
 }

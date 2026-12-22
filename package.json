@@ -7,7 +7,7 @@
   },
   "scripts": {
     "test": "pnpm --filter @don-oogiri/engine test",
-    "test:run": "pnpm --filter @don-oogiri/engine test:run && tsx --tsconfig packages/mc-ui/tsconfig.json --test packages/mc-ui/test/match-timer.test.mjs packages/mc-ui/test/server-version.test.mjs packages/server/test/deploy-config.test.mjs",
+    "test:run": "pnpm --filter @don-oogiri/engine test:run && tsx --tsconfig packages/mc-ui/tsconfig.json --test packages/mc-ui/test/match-timer.test.mjs packages/mc-ui/test/local-match.test.mjs packages/mc-ui/test/room-integration.test.mjs packages/mc-ui/test/projection-channel.test.mjs packages/mc-ui/test/server-version.test.mjs packages/server/test/vote-room.test.mjs packages/server/test/deploy-config.test.mjs && tsx --tsconfig packages/audience-ui/tsconfig.json --test packages/audience-ui/test/phase-view.test.mjs",
     "dev": "concurrently -n server,mc-ui,audience-ui -c blue,magenta,green \"pnpm:dev:server\" \"pnpm:dev:mc-ui\" \"pnpm:dev:audience-ui\"",
     "dev:server": "pnpm --filter @don-oogiri/server dev",
     "dev:mc-ui": "pnpm --filter @don-oogiri/mc-ui dev",

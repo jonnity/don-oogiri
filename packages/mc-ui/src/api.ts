@@ -7,7 +7,7 @@ export async function createMatch(
   const res = await fetch(`${baseUrl}/api/matches`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(req),
+    body: JSON.stringify({ display: req.display }),
   });
   if (!res.ok) {
     const body = await res.text();

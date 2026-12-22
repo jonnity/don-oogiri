@@ -1,30 +1,22 @@
-/**
- * サーバ(DO)とクライアント(MC操作卓/観客ページ)間で共有するメッセージ形状。
- * WebSocketの配線に依存しない純粋な型定義のみを置く。
- */
-import type { CreateTeamInput, MatchConfig, MatchEvent, MatchState } from "./types.js";
+import type { TeamId } from "./types.js";
+import type { AudienceDisplay, RoomState } from "./voting.js";
 
-export interface CreateMatchRequest {
-  config: MatchConfig;
-  red: CreateTeamInput;
-  blue: CreateTeamInput;
-  topic: string;
-}
+export interface CreateMatchRequest { display: AudienceDisplay }   // 試合設定はサーバーへ送らない
+export interface CreateMatchResponse { matchId: string; mcToken: string }
 
-export interface CreateMatchResponse {
-  matchId: string;
-  mcToken: string;
-}
+export type McCommand =
+  | { type: "SET_DISPLAY"; display: AudienceDisplay }
+  | { type: "OPEN_VOTING"; roundId: number }
+  | { type: "CLOSE_VOTING"; roundId: number };
 
-/** サーバ→クライアント。stateは常にスナップショット全体。serverTimeはクライアントのクロックオフセット計算用。 */
+export type ClientMessage =
+  | { type: "mc"; mcToken: string; command: McCommand }
+  | { type: "vote"; team: TeamId };          // voterId は今どおり WS の ?voterId=
+
 export type ServerMessage =
-  | { type: "state"; state: MatchState; serverTime: number }
-  | { type: "error"; message: string; code?: "forbidden" }
-  /** AUDIENCE_VOTE_CASTを送った本人にのみ返す個別応答（ブロードキャストしない）。 */
+  | { type: "room"; room: RoomState }
+  | { type: "error"; message: string; code?: "forbidden" | "outdated_client" }
   | { type: "vote_ack"; accepted: boolean; reason?: string };
-
-/** クライアント→サーバ。 */
-export type ClientMessage = { type: "event"; mcToken?: string; event: MatchEvent };
 
 /** `GET /` のヘルスチェック応答。versionは版を返さない旧サーバーでは存在しない。 */
 export interface ServerInfoResponse {

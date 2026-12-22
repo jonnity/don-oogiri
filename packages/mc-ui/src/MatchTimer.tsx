@@ -1,9 +1,10 @@
+import type { Clock } from "./matchClock.js";
 import { useEffect, useState } from "react";
 import { activeTimerStart, readTimerDisplay, type MatchState } from "@don-oogiri/engine";
 
 interface MatchTimerProps {
   state: MatchState;
-  clockOffset: number;
+  clock: Clock;
 }
 
 const URGENT_THRESHOLD_MS = 30_000;
@@ -20,10 +21,10 @@ function formatMs(ms: number): string {
  * 試合全体の制限時間の残り表示。両者思考と通常前進の実時間だけを消費するため
  * （発表中/投票中の時間稼ぎは圧迫しない）、計時の起点があるときだけ更新し、
  * それ以外（未開始・発表中・投票中）は残り時間を静的に表示する。
- * 消化後も逆転するか阻止されるまで試合は続く。最後の投票を経て
+ * 中央を越えた後のラスト1答では0:00に戻す。最後の投票を経て
  * エンジンが延長と判定したときだけ「延長中」を表示する。
  */
-export function MatchTimer({ state, clockOffset }: MatchTimerProps) {
+export function MatchTimer({ state, clock }: MatchTimerProps) {
   const start = activeTimerStart(state);
   const [, setTick] = useState(0);
 
@@ -32,10 +33,9 @@ export function MatchTimer({ state, clockOffset }: MatchTimerProps) {
     const tick = () => setTick(previous => previous + 1);
     const id = setInterval(tick, TICK_INTERVAL_MS);
     return () => clearInterval(id);
-  }, [start, clockOffset, state.phase]);
+  }, [start, clock, state.phase]);
 
-  // オフ（off）も残量不明（unknown）も欄を出さない。不明を NaN・0・満額で表示しない。
-  const display = readTimerDisplay(state, Date.now() + clockOffset);
+  const display = readTimerDisplay(state, clock());
   if (display.kind !== "known") return null;
   const { remainingMs } = display;
 

@@ -1,7 +1,7 @@
 import { expect, type Page } from '@playwright/test';
 import { isDeepStrictEqual } from 'node:util';
-import type { MatchState, ServerMessage, TeamId, CreateMatchResponse } from '@don-oogiri/engine';
-import type { CreateDemoMatchInput, DemoActions, DemoMatch, DemoUrls, ScreenRole, StateExpectation } from '../types';
+import type { ServerMessage, TeamId, CreateMatchResponse } from '@don-oogiri/engine';
+import type { DemoState as MatchState, CreateDemoMatchInput, DemoActions, DemoMatch, DemoUrls, ScreenRole, StateExpectation } from '../types';
 
 export interface Observations { state?: MatchState; sequence: number; acks: { sequence: number; accepted: boolean }[]; errors: string[] }
 export function observe(page: Page): Observations {
@@ -9,7 +9,7 @@ export function observe(page: Page): Observations {
   page.on('websocket', socket => {
     socket.on('framereceived', ({ payload }) => {
       try {
-        const message = JSON.parse(payload.toString()) as ServerMessage;
+        const message = JSON.parse(payload.toString()) as ServerMessage | { type: 'state'; state: MatchState };
         cache.sequence++;
         if (message.type === 'state') cache.state = message.state;
         if (message.type === 'vote_ack') cache.acks.push({ sequence: cache.sequence, accepted: message.accepted });

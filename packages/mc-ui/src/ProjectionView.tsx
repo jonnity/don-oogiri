@@ -1,9 +1,11 @@
+import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { currentWriters, type TeamId } from "@don-oogiri/engine";
+import { currentWriters, type MatchState, type TeamId } from "@don-oogiri/engine";
 import { buildAudienceUrl } from "./AudienceLink.js";
 import { MarkerBar } from "./MarkerBar.js";
 import { MatchTimer } from "./MatchTimer.js";
-import { useMatchSocket } from "./useMatchSocket.js";
+import { createMatchClock } from "./matchClock.js";
+import { openProjectionChannel, readProjectionSnapshot, type ProjectionChannel } from "./projectionChannel.js";
 
 interface ProjectionViewProps {
   serverUrl: string;
@@ -15,14 +17,42 @@ interface ProjectionViewProps {
  * プロジェクター投影用の画面（装飾はPhase4）。会場の別モニタ/プロジェクターに
  * 表示する想定で、MC操作卓の入力UIは持たず状態の閲覧とQRコード表示のみ行う。
  */
-export function ProjectionView({ serverUrl, audienceBaseUrl, matchId }: ProjectionViewProps) {
-  const { state, clockOffset, status } = useMatchSocket(serverUrl, matchId);
+export function ProjectionView({ audienceBaseUrl, matchId }: ProjectionViewProps) {
+  const [state, setState] = useState<MatchState | null>(null);
+  const [invalid, setInvalid] = useState(false);
+  const offset = useRef(-Infinity);
+  const [clock] = useState(() => createMatchClock(() => Date.now() + offset.current));
+  useEffect(() => {
+    let disposed = false;
+    let channel: ProjectionChannel | undefined;
+    void openProjectionChannel(matchId, message => {
+      if (disposed || message.type !== "state") return;
+      try {
+        const snapshot = readProjectionSnapshot(message, Date.now(), offset.current);
+        offset.current = snapshot.clockOffset;
+        setState(snapshot.state);
+        setInvalid(false);
+      } catch {
+        setInvalid(true);
+      }
+    }).then(opened => {
+      if (disposed) return opened.close();
+      channel = opened;
+      channel.send({ type: "hello", matchId });
+    }).catch(() => { if (!disposed) setInvalid(true); });
+    return () => {
+      disposed = true;
+      channel?.close();
+    };
+  }, [matchId]);
+  const error = invalid && <p className="error">試合の計時データを読み込めませんでした</p>;
   const audienceUrl = buildAudienceUrl(audienceBaseUrl, matchId);
 
   if (!state) {
     return (
       <main className="projection">
-        <p>状態を読み込み中... (接続: {status})</p>
+        {error}
+        <p>MC操作卓からの状態を待っています</p>
       </main>
     );
   }
@@ -40,15 +70,15 @@ export function ProjectionView({ serverUrl, audienceBaseUrl, matchId }: Projecti
 
   return (
     <main className="projection">
-      {status === "closed" && <p className="error">切断・再接続待ち</p>}
+      {error}
       <div className="projection__timer">
-        <MatchTimer state={state} clockOffset={clockOffset} />
+        <MatchTimer state={state} clock={clock} />
       </div>
       <p className="projection__topic">
         <span className="projection__topic-label">お題</span>
         {state.topic}
       </p>
-      <MarkerBar state={state} clockOffset={clockOffset} />
+      <MarkerBar state={state} clock={clock} />
       <div className="projection__next-writers">
         <div className="projection__next-writer projection__next-writer--red">
           <span className="projection__next-writer-label">{label("red")}</span>

@@ -8,6 +8,7 @@ import {
   type MatchConfig,
   type MatchEvent,
   type MatchState,
+  type MatchSetup,
   type TeamId,
   type TeamRoster,
 } from "./types.js";
@@ -43,7 +44,9 @@ export function createMatch(
   red: CreateTeamInput,
   blue: CreateTeamInput,
   topic: string,
+  votingRoundId = 0,
 ): MatchState {
+  requireValid(validCount(votingRoundId), "invalid votingRoundId");
   if (!config || !Number.isFinite(config.laneLength) || !Number.isFinite(config.centerToEdgeMs) ||
       config.laneLength <= 0 || config.centerToEdgeMs <= 0 || typeof topic !== "string") {
     throw new IllegalTransitionError(
@@ -61,7 +64,7 @@ export function createMatch(
     }
   }
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     decisionId: 0,
     phase: "setup",
     config: {
@@ -81,8 +84,7 @@ export function createMatch(
     matchStartTime: null,
     timeLimitElapsedMs: 0,
     currentAnswerer: { red: null, blue: null },
-    audienceVotes: { red: 0, blue: 0 },
-    votingRoundId: 0,
+    votingRoundId,
     topic,
     qrVisible: true,
     speedMultiplier: 1,
@@ -135,18 +137,13 @@ function isTeam(value: unknown): value is TeamId {
   return value === "red" || value === "blue";
 }
 
-/** 版と進行情報が共に無い旧試合だけを閲覧専用として扱う。 */
-export function isLegacyMatch(state: MatchState): boolean {
-  return !("schemaVersion" in state) && !("progress" in state) && !("decisionId" in state);
-}
-
 export function activeTimerStart(state: MatchState): number | null {
   if (state.config.matchTimeLimitMs === null) return null;
   if (state.progress?.kind === "thinking") {
     requireValid(Number.isFinite(state.progress.thinkingSinceMs), "invalid thinking timer");
     return state.progress.thinkingSinceMs;
   }
-  if (state.movement.status === "advancing" && (isLegacyMatch(state) || state.progress?.kind === "regular")) {
+  if (state.movement.status === "advancing" && state.progress.kind === "regular") {
     return state.movement.startTime;
   }
   return null;
@@ -157,7 +154,7 @@ type Wake = { atMs: number; kind: Boundary | "cross" };
 /** 丸め誤差で到達が1msずれる場合も、描画と同じ位置式で最初の整数msを選ぶ。 */
 function firstReached(candidate: number, reached: (ms: number) => boolean): number {
   let at = Math.ceil(candidate);
-  requireValid(Number.isSafeInteger(at), "invalid alarm time");
+  requireValid(Number.isSafeInteger(at), "invalid wake time");
   if (reached(at) && !reached(at - 1)) return at;
   // 極端に遅い速度でも1msずつ探索しない。
   let low = -Number.MAX_SAFE_INTEGER;
@@ -172,11 +169,10 @@ function firstReached(candidate: number, reached: (ms: number) => boolean): numb
 }
 
 export function nextBoundary(state: MatchState): Wake | null {
-  if (isLegacyMatch(state)) return null;
   const { movement, config, progress, timeLimitElapsedMs } = state;
   const start = activeTimerStart(state);
   let time: number | null = null;
-  if (start !== null && config.matchTimeLimitMs !== null && timeLimitElapsedMs !== undefined) {
+  if (start !== null && config.matchTimeLimitMs !== null) {
     const limit = config.matchTimeLimitMs;
     time = firstReached(start + (limit - timeLimitElapsedMs), ms => timeLimitElapsedMs + (ms - start) >= limit);
   }
@@ -197,20 +193,12 @@ export function nextBoundary(state: MatchState): Wake | null {
   return { atMs: arrival, kind: time === arrival ? "both" : "edge" };
 }
 
-/** 旧配信で累積がなくても、まだ一度も前進していない開始状態だけは消費量が確定する。 */
 export function readTimerBudget(state: MatchState, now: number) {
-  const { movement, phase } = state;
+  const { movement } = state;
   requireValid(Number.isFinite(now), "invalid time");
   const limit = state.config.matchTimeLimitMs;
   validateLimit(limit);
-  let elapsed = state.timeLimitElapsedMs;
-  if (
-    elapsed === undefined && isLegacyMatch(state) &&
-    movement.status === "idle" &&
-    (phase === "setup" || phase === "initial_writing")
-  ) {
-    elapsed = 0;
-  }
+  const elapsed = state.timeLimitElapsedMs;
   if (typeof elapsed !== "number" || !Number.isFinite(elapsed) || elapsed < 0) {
     throw new IllegalTransitionError("invalid timeLimitElapsedMs");
   }
@@ -235,38 +223,11 @@ export function readTimerBudget(state: MatchState, now: number) {
   return { matchTimeLimitMs: limit, timeLimitElapsedMs: elapsed, consumedMs };
 }
 
-/**
- * 表示専用の残量。「オフ（制限時間なし）」と「不明（値が無く、正しい累積が分からない）」を
- * 区別して持つ。不明は null（オフ）や 0・満額に潰さず、表示側はタイマーを出さない。
- * サーバーの判定には使わない（判定は readTimerBudget / matchTimeLimitRemainingMs の厳密な経路）。
- */
-export type TimerDisplay =
-  | { kind: "off" }
-  | { kind: "unknown" }
-  | { kind: "known"; remainingMs: number };
+export type TimerDisplay = { kind: "off" } | { kind: "known"; remainingMs: number };
 
-/**
- * クライアント表示用。壊れた値（非有限・負・型違い）は従来どおり例外で拒否するが、
- * 「値が無い」場合は拒否せず次のとおり扱う。
- * - 制限なし（limit === null）: elapsed を検査せず off。
- * - 旧形式の elapsed 欠落かつ開始前（setup / initial_writing の idle）: 0 と確定。
- * - それ以外の elapsed 欠落: 累積が不明のため unknown。
- */
 export function readTimerDisplay(state: MatchState, now: number): TimerDisplay {
-  const limit = state.config.matchTimeLimitMs;
-  validateLimit(limit);
-  if (limit === null) return { kind: "off" };
-  if (
-    state.timeLimitElapsedMs === undefined &&
-    !(
-      isLegacyMatch(state) && state.movement.status === "idle" &&
-      (state.phase === "setup" || state.phase === "initial_writing")
-    )
-  ) {
-    return { kind: "unknown" };
-  }
-  const { consumedMs } = readTimerBudget(state, now);
-  return { kind: "known", remainingMs: Math.max(0, limit - consumedMs) };
+  const remainingMs = matchTimeLimitRemainingMs(state, now);
+  return remainingMs === null ? { kind: "off" } : { kind: "known", remainingMs };
 }
 
 /**
@@ -292,28 +253,26 @@ function foldElapsedTime(state: MatchState, now: number): number {
 }
 
 /**
- * 端到達・時間満了・延長中の中央越えを、遅延実行（DOアラームの遅延等）が
- * あっても本来の到達時刻で再現する。前進中の端到達はラスト1答を残し、
- * 延長の中央越えだけ即finishedにする。投票の解決はMCの操作を待つ。
+ * MC のタイマーが遅れても本来の期限で止める。延長中の中央越えもラスト1答にし、
+ * 勝敗の確定は常に MC の操作を待つ。
  */
 export function checkTimers(state: MatchState, now: number): MatchState {
   const boundary = nextBoundary(state);
   if (!boundary || now < boundary.atMs) return state;
   const { atMs, kind } = boundary;
   const position = positionAt(state, atMs);
-  if (kind === "cross") return finish(state, state.advancingTeam!, "time_limit", position);
   const timeLimitElapsedMs = foldElapsedTime(state, atMs);
   if (state.progress.kind === "thinking") {
     return { ...state, timeLimitElapsedMs, progress: { kind: "lastChoose" } };
   }
   return {
     ...state, timeLimitElapsedMs, movement: { status: "frozen", position },
-    progress: { kind: "last", cause: kind },
+    progress: { kind: "last", cause: kind === "cross" ? "time" : kind },
   };
 }
 
 /**
- * サーバがアラームを仕込むべき次の時刻。停止中でも両者思考なら時間満了を予約する。
+ * MC がタイマーを予約する次の時刻。停止中でも両者思考なら時間満了を予約する。
  * 発表中・投票中・確定待ち・finished後はnull。
  */
 export function nextWakeTime(state: MatchState): number | null {
@@ -344,13 +303,13 @@ export function laneLeader(state: MatchState): TeamId | null {
 /**
  * VOTE_RESULT解決時、時間満了・端到達後の票から続行と決着を分ける。
  * 発表中/投票中は時間を消費しない。従来は前進の累積消費時間を投票解決時だけ
- * 検査していたが、両者思考でも時間が進むため満了した瞬間をアラームで検出する。
+ * 検査していたが、両者思考でも時間が進むため満了した瞬間をタイマーで検出する。
  * 到達や消化だけでは確定させず、阻止側のNOMINATEでラスト1答を許す。
  * 投票が解決した時点で次のように判定する。
  *   - 占有量の優勢側が得票でも勝つか同票なら逆転阻止。中央なら得票で決める。
  *   - まだ逆転の途上（劣勢側から押し返している最中）なら確定させず、
  *     次の回（阻止する側の次の指名→投票）まで継続する。
- *     制限時間消化後は逆転するか阻止する側が同票以上で止めるまで続く。
+ *     中央を越えた後も、越えられた側にラスト1答を残す。
  *   - 端だけなら押し返しは通常時間に戻す。到達を即勝利にはしない。
  */
 function resolveLastVote(state: MatchState, tally: Tally, winner: TeamId | null): Progress {
@@ -451,55 +410,9 @@ function applyNominate(state: MatchState, now: number): MatchState {
     progress: solo ? { kind: "last", cause: "time" } : state.progress,
     movement: { status: "frozen", position },
     timeLimitElapsedMs: foldElapsedTime(state, now),
-    audienceVotes: { red: 0, blue: 0 },
     votingRoundId: state.votingRoundId + 1,
     currentAnswerer: { ...state.currentAnswerer, [writer]: currentRunnerName(state.teams[writer]) },
   };
-}
-
-/**
- * previousTeamが指定された場合（同一投票ラウンド内での再選択）は、旧選択を取り消してから新選択を加える。
- * previousTeamとteamが同じ場合は変更なしのため何もしない。
- */
-function applyAudienceVoteCast(
-  state: MatchState,
-  team: TeamId,
-  previousTeam: TeamId | undefined,
-): MatchState {
-  if (state.phase !== "voting") {
-    throw new IllegalTransitionError(
-      `AUDIENCE_VOTE_CAST is only valid in 'voting', got '${state.phase}'`,
-    );
-  }
-  requireValid(isTeam(team) && (previousTeam === undefined || isTeam(previousTeam)), "invalid vote");
-  if (previousTeam === team) return state;
-  const withoutPrevious = previousTeam
-    ? {
-        ...state.audienceVotes,
-        [previousTeam]: Math.max(0, state.audienceVotes[previousTeam] - 1),
-      }
-    : state.audienceVotes;
-  return {
-    ...state,
-    audienceVotes: {
-      ...withoutPrevious,
-      [team]: withoutPrevious[team] + 1,
-    },
-  };
-}
-
-function applyCloseVoting(state: MatchState, now: number): MatchState {
-  if (state.phase !== "voting") {
-    throw new IllegalTransitionError(
-      `CLOSE_VOTING is only valid in 'voting', got '${state.phase}'`,
-    );
-  }
-  return applyVoteResult(
-    state,
-    state.audienceVotes.red,
-    state.audienceVotes.blue,
-    now, "audience",
-  );
 }
 
 function incrementRunner(state: MatchState, team: TeamId): MatchState {
@@ -700,7 +613,6 @@ function applyResetMatch(state: MatchState): MatchState {
     matchStartTime: null,
     timeLimitElapsedMs: 0,
     currentAnswerer: { red: null, blue: null },
-    audienceVotes: { red: 0, blue: 0 },
   };
 }
 
@@ -712,10 +624,10 @@ function applyResetMatch(state: MatchState): MatchState {
  */
 function applyNewMatch(
   state: MatchState,
-  event: { config: MatchConfig; red: CreateTeamInput; blue: CreateTeamInput; topic: string },
+  event: MatchSetup,
 ): MatchState {
-  const fresh = createMatch(event.config, event.red, event.blue, event.topic);
-  return { ...fresh, votingRoundId: state.votingRoundId, decisionId: state.decisionId };
+  const fresh = createMatch(event.config, event.red, event.blue, event.topic, state.votingRoundId);
+  return { ...fresh, decisionId: state.decisionId };
 }
 
 /** 状態機械の唯一のエントリポイント。不正な遷移は IllegalTransitionError を投げる。 */
@@ -725,9 +637,8 @@ export function transition(
   now: number,
 ): MatchState {
   // 前進中の端到達・制限時間満了は最優先。ラスト1答への指名も同じ時刻に受ける。
-  // 延長で中央を越えてfinishedになった場合は、確定を優先して指名を拒否する。
+  // 延長で中央を越えた時刻の指名も、越えた位置でのラスト1答として受ける。
   validateMatch(state, now);
-  requireValid(!isLegacyMatch(state), "旧試合は閲覧専用です");
   const current = checkTimers(state, now);
   const next = applyEvent(current, event, now);
   validateMatch(next, now);
@@ -754,10 +665,9 @@ function applyEvent(current: MatchState, event: MatchEvent, now: number): MatchS
       return applyNominate(current, now);
     case "VOTE_RESULT":
       return applyVoteResult(current, event.redVotes, event.blueVotes, now);
-    case "AUDIENCE_VOTE_CAST":
-      return applyAudienceVoteCast(current, event.team, event.previousTeam);
     case "CLOSE_VOTING":
-      return applyCloseVoting(current, now);
+      requireValid(event.votingRoundId === current.votingRoundId, "invalid voting round");
+      return applyVoteResult(current, event.redVotes, event.blueVotes, now, "audience");
     case "SET_TOPIC":
       return applySetTopic(current, event.topic);
     case "SET_QR_VISIBLE":
@@ -828,8 +738,7 @@ function validCount(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
-/** 画面では累積欠落だけを「不明」として許容し、判定・保存では必ず検証する。 */
-export function validateMatch(state: MatchState, now: number, display = false): void {
+export function validateMatch(state: MatchState, now: number): void {
   const { config, movement, phase, progress, advancingTeam, defendingTeam } = state;
   requireValid(!!config && !!movement, "missing marker data");
   const speed = advanceSpeed(config, state.speedMultiplier);
@@ -845,12 +754,10 @@ export function validateMatch(state: MatchState, now: number, display = false): 
       "invalid stopped position");
   }
   validateLimit(config.matchTimeLimitMs);
-  const missing = display && state.timeLimitElapsedMs === undefined;
-  if (!missing) readTimerBudget(state, now);
-  if (isLegacyMatch(state)) return;
-  requireValid(state.schemaVersion === 2 && !!progress && validCount(state.decisionId) &&
-    validCount(state.votingRoundId) && !!state.audienceVotes && validCount(state.audienceVotes.red) && validCount(state.audienceVotes.blue),
+  requireValid(state.schemaVersion === 3 && !!progress && validCount(state.decisionId) &&
+    validCount(state.votingRoundId),
     "invalid match version or counters");
+  readTimerBudget(state, now);
   requireValid(typeof state.topic === "string" && typeof state.qrVisible === "boolean" &&
     (phase === "setup" ? state.matchStartTime === null : Number.isFinite(state.matchStartTime)), "invalid match data");
   for (const team of ["red", "blue"] as const) {
@@ -868,8 +775,8 @@ export function validateMatch(state: MatchState, now: number, display = false): 
   const roles = isTeam(advancingTeam) && defendingTeam === otherTeam(advancingTeam);
   const stopped = movement.status === "frozen";
   const limit = config.matchTimeLimitMs;
-  const expired = limit !== null && (missing || state.timeLimitElapsedMs === limit);
-  const regular = limit === null || missing || state.timeLimitElapsedMs < limit;
+  const expired = limit !== null && state.timeLimitElapsedMs === limit;
+  const regular = limit === null || state.timeLimitElapsedMs < limit;
   const edge = movement.status === "frozen" && (movement.position === 0 || movement.position === config.laneLength);
   const correctTime = (cause: string) => cause === "edge" ? regular && edge : expired;
   const playing = ["regular", "last", "overtime"].includes(progress.kind);
@@ -883,7 +790,7 @@ export function validateMatch(state: MatchState, now: number, display = false): 
   switch (progress.kind) {
     case "inactive":
       if (phase === "setup") {
-        requireValid(movement.status === "idle" && (missing || state.timeLimitElapsedMs === 0), "invalid setup");
+        requireValid(movement.status === "idle" && state.timeLimitElapsedMs === 0, "invalid setup");
       } else {
         requireValid(phase === "finished" && stopped && (state.winner === null || isTeam(state.winner)) &&
           ((state.matchEndReason === "arrival" && edge && regular) ||
