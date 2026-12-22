@@ -8,7 +8,9 @@ import { createMatchController } from "../src/matchController.ts";
 import { createMatchClock } from "../src/matchClock.ts";
 import { getHotkeyActions, MatchControls } from "../src/MatchControls.tsx";
 import { MatchTimer } from "../src/MatchTimer.tsx";
-import { describeStatus } from "../src/MarkerBar.tsx";
+import { describeStatus, MarkerBar } from "../src/MarkerBar.tsx";
+import { readProjectionSnapshot } from "../src/projectionChannel.ts";
+import { SetupForm } from "../src/SetupForm.tsx";
 import { resolveLastMatchConfig, setLastMatchConfig, toMatchTimeLimitMs } from "../src/settings.ts";
 
 const request = {
@@ -116,6 +118,113 @@ for (const moving of [false, true]) {
 }
 
 const short = { ...request, config: { ...request.config, centerToEdgeMs: 50000, matchTimeLimitMs: 5000 } };
+
+function pushingBack(t) {
+  const h = harness(createMatch({ ...short.config, matchTimeLimitMs: 6000 }, request.red, request.blue, request.topic));
+  t.after(() => h.mc.dispose());
+  h.send(start, first, complete);
+  h.now = 4000;
+  h.send(nominate);
+  h.mc.onRoom(open(1));
+  h.send(manual(0, 1));
+  h.mc.onRoom(closed(1));
+  assert.deepEqual(h.due(), [6000]);
+  assert.deepEqual(h.commands, [opening(1), closing(1)]);
+  h.commands.length = 0;
+  return h;
+}
+
+function checkScreens(h, timer, status) {
+  const message = { type: "state", matchId: "m", ...structuredClone(h.published.at(-1)) };
+  const projection = readProjectionSnapshot(message, message.sentAt, -Infinity);
+  const render = state => [MatchTimer, MarkerBar].map(component =>
+    renderToStaticMarkup(createElement(component, { state, clock: () => h.now })));
+  const mc = render(h.mc.state);
+  assert.deepEqual(render(projection.state), mc);
+  assert.match(mc[0], timer);
+  assert.match(mc[1], status);
+  return mc[1];
+}
+
+function checkNomination(state, label) {
+  const actions = getHotkeyActions(state);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].label, label);
+  assert.deepEqual(actions[0].intent, { kind: "event", event: nominate });
+  assert.deepEqual(actions[0].keys, ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]);
+  const controls = renderToStaticMarkup(createElement(MatchControls, { state, enabled: true }));
+  assert.ok(controls.includes("<button>" + label));
+  return controls;
+}
+
+test("押し返し中は満了で延長だけを配信し、MCと投影で同じ位置・時計を表示する", t => {
+  const h = pushingBack(t);
+  const count = h.published.length;
+  h.fire(5999, 6000);
+  assert.deepEqual(h.due(), [6000]);
+  assert.equal(h.published.length, count);
+  checkScreens(h, /0:01/, /🔵進行中（端まで/);
+  h.fire(6000);
+  assert.deepEqual(h.published.slice(count), [{ state: h.mc.state, sentAt: 6000 }]);
+  assert.deepEqual(h.mc.state.progress, { kind: "overtime", comebackTeam: "blue" });
+  assert.equal(h.mc.state.movement.status, "advancing");
+  assert.deepEqual(h.due(), [8001]);
+  const bar = checkScreens(h, /延長中/, /延長・🔵進行中（中央まで2\.0秒）/);
+  assert.match(bar, /marker-bar__status--blue/);
+  assert.match(bar, /left:52%;transition-duration:0ms/);
+  assert.doesNotMatch(checkNomination(h.mc.state, "指名（前進ストップ→投票開始）"), /ラスト1答/);
+  h.now = 7000;
+  h.mc.onHello();
+  assert.deepEqual(h.published.slice(count + 1), [{ state: h.mc.state, sentAt: 7000 }]);
+  assert.match(checkScreens(h, /延長中/, /中央まで1\.0秒/), /left:51%/);
+  h.fire(8001);
+  assert.deepEqual(h.due(), []);
+  assert.deepEqual(h.commands, []);
+  assert.doesNotMatch(checkScreens(h, /0:00/, /ラスト1答・時間切れ/), /まで/);
+  checkNomination(h.mc.state, "指名（ラスト1答→投票開始）");
+});
+
+test("満了の処理が中央越えまで遅れたら最後の状態だけを投影に送る", t => {
+  const h = pushingBack(t);
+  const count = h.published.length;
+  h.fire(999_999, 6000);
+  assert.deepEqual(h.published.slice(count), [{ state: h.mc.state, sentAt: 999_999 }]);
+  assert.deepEqual(h.mc.state.movement, { status: "frozen", position: 49.999 });
+  checkScreens(h, /0:00/, /ラスト1答・時間切れ/);
+  assert.deepEqual(h.due(), []);
+  assert.deepEqual(h.commands, []);
+});
+
+for (const at of [6000, 7000, 8000, 8001]) {
+  test(`押し返し中の指名はタイマーとどちらが先でも1回だけ投票を開く（${at}）`, t => {
+    const states = [false, true].map(timerFirst => {
+      const h = pushingBack(t);
+      h.now = at;
+      if (timerFirst) h.fire(at, 6000);
+      h.send(nominate);
+      assert.deepEqual(h.commands, [opening(2)]);
+      h.mc.onRoom(open(2));
+      assert.deepEqual(h.due(), []);
+      assert.equal(h.mc.state.votingRoundId, 2);
+      if (at <= 8000) {
+        assert.doesNotMatch(checkScreens(h, /延長中/, /延長・投票中/), /まで/);
+      } else {
+        checkScreens(h, /0:00/, /ラスト1答・投票中/);
+      }
+      return h.mc.state;
+    });
+    assert.deepEqual(states[0], states[1]);
+  });
+}
+
+test("試合作成の説明で劣勢側の前進中の延長とラスト1答を区別する", t => {
+  mockSettings(t);
+  const html = renderToStaticMarkup(createElement(SetupForm, { isSubmitting: false }));
+  assert.match(html, /制限時間\(分\)。.*劣勢側が前進中ならそのまま延長.*それ以外の時間切れ・端到達ではラスト1答/);
+  assert.doesNotMatch(html, /時間切れ・端到達でラスト1答です/);
+  assert.match(html, /試合を作成/);
+});
+
 for (const delay of [0, 5000, "指名"]) {
   test(`延長の中央越えは時間切れのラスト1答で停止（${delay}）`, () => {
     const h = harness(null);
