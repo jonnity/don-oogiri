@@ -8,8 +8,8 @@ const red = { name: "赤", members: ["赤1", "赤2"] };
 const blue = { name: "青", members: ["青1", "青2"] };
 const status = (state, now) => describeStatus(state, secondsToStop(state, now));
 
-function regular(first = "red") {
-  let s = transition(createMatch(config, red, blue, "お題"), { type: "START_MATCH" }, 0);
+function regular(first = "red", settings = config) {
+  let s = transition(createMatch(settings, red, blue, "お題"), { type: "START_MATCH" }, 0);
   s = transition(s, { type: "NOMINATE_FIRST", team: first }, 0);
   return transition(s, { type: "COMPLETE_FIRST_ANSWER" }, 0);
 }
@@ -35,6 +35,23 @@ test("通常の前進中は今までどおり「端まで」", () => {
   assert.equal(status(s, 0), "🔴進行中（端まで50.0秒）");
   assert.equal(status(s, 1000), "🔴進行中（端まで49.0秒）");
   assert.equal(describeStatus(s), "🔴進行中");
+});
+
+test("通常投票で反転して延長に直行すると、中央越えまでの秒数が0.0でも越えるまでは前進する", () => {
+  const moving = regular("red", { ...config, matchTimeLimitMs: 6000 });
+  const vote = transition(moving, { type: "NOMINATE" }, 4000);
+  const back = transition(vote, { type: "VOTE_RESULT", redVotes: 0, blueVotes: 1 }, 4000);
+  assert.equal(status(back, 5999), "🔵進行中（端まで52.0秒）");
+  const direct = checkTimers(back, 6000);
+  for (const [now, seconds, label] of [
+    [6000, 2.001, "2.0"], [7000, 1.001, "1.0"], [7950, 0.051, "0.1"],
+    [7952, 0.049, "0.0"], [8000, 0.001, "0.0"],
+  ]) {
+    assert.equal(checkTimers(direct, now), direct);
+    assert.equal(secondsToStop(direct, now), seconds);
+    assert.equal(status(direct, now), `延長・🔵進行中（中央まで${label}秒）`);
+  }
+  assert.equal(status(checkTimers(direct, 8001), 8001), "ラスト1答・時間切れ");
 });
 
 test("延長の前進中は「中央まで」を小数1桁で出し、時刻とともに減る", () => {

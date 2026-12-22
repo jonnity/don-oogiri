@@ -242,7 +242,7 @@ export function matchTimeLimitRemainingMs(state: MatchState, now: number): numbe
 }
 
 /**
- * 思考または通常前進から遷移する（＝進行が止まる）直前に呼び、その区間の経過時間を
+ * 思考または通常前進から遷移する（延長へ直行する場合は計時だけが止まる）直前に呼び、その区間の経過時間を
  * timeLimitElapsedMsへ畳み込む。計時中でなければ何もしない。呼び出し側は、
  * startTimeを書き換える（rebaseする）場合も含め、計時の「区間」が終わる/切り替わる
  * すべての箇所でこれを通すこと。通さないと、rebase前の区間の消費分が silently 消える
@@ -253,7 +253,7 @@ function foldElapsedTime(state: MatchState, now: number): number {
 }
 
 /**
- * MC のタイマーが遅れても本来の期限で止める。延長中の中央越えもラスト1答にし、
+ * MC のタイマーが遅れても本来の期限の位置で判定する。延長中の中央越えもラスト1答で止め、
  * 勝敗の確定は常に MC の操作を待つ。
  */
 export function checkTimers(state: MatchState, now: number): MatchState {
@@ -264,6 +264,18 @@ export function checkTimers(state: MatchState, now: number): MatchState {
   const timeLimitElapsedMs = foldElapsedTime(state, atMs);
   if (state.progress.kind === "thinking") {
     return { ...state, timeLimitElapsedMs, progress: { kind: "lastChoose" } };
+  }
+  const { advancingTeam } = state;
+  if (kind === "time" && state.progress.kind === "regular" &&
+      state.movement.status === "advancing" && advancingTeam !== null) {
+    const leader = leaderAt(position, state.config.laneLength);
+    if (leader !== null && leader !== advancingTeam) {
+      // 押し返しの軌道を保つ。遅延時は延長の次の期限（中央越え）も同じ操作の前に処理する。
+      return checkTimers({
+        ...state, timeLimitElapsedMs, phase: "challenge_writing",
+        progress: { kind: "overtime", comebackTeam: advancingTeam },
+      }, now);
+    }
   }
   return {
     ...state, timeLimitElapsedMs, movement: { status: "frozen", position },
@@ -294,17 +306,22 @@ function finish(state: MatchState, result: Result, reason: "arrival" | "time_lim
   };
 }
 
+function leaderAt(position: number, laneLength: number): TeamId | null {
+  const center = laneLength / 2;
+  if (position === center) return null;
+  return position > center ? "red" : "blue";
+}
+
 export function laneLeader(state: MatchState): TeamId | null {
   const position = state.movement.status === "frozen" ? state.movement.position : state.config.laneLength / 2;
-  if (position === state.config.laneLength / 2) return null;
-  return position > state.config.laneLength / 2 ? "red" : "blue";
+  return leaderAt(position, state.config.laneLength);
 }
 
 /**
  * VOTE_RESULT解決時、時間満了・端到達後の票から続行と決着を分ける。
  * 発表中/投票中は時間を消費しない。従来は前進の累積消費時間を投票解決時だけ
  * 検査していたが、両者思考でも時間が進むため満了した瞬間をタイマーで検出する。
- * 到達や消化だけでは確定させず、阻止側のNOMINATEでラスト1答を許す。
+ * 到達や消化だけでは確定させず、停止した場合は阻止側のNOMINATEでラスト1答を許す。
  * 投票が解決した時点で次のように判定する。
  *   - 占有量の優勢側が得票でも勝つか同票なら逆転阻止。中央なら得票で決める。
  *   - まだ逆転の途上（劣勢側から押し返している最中）なら確定させず、
@@ -637,6 +654,7 @@ export function transition(
   now: number,
 ): MatchState {
   // 前進中の端到達・制限時間満了は最優先。ラスト1答への指名も同じ時刻に受ける。
+  // 押し返し中の満了と同時の指名は、延長に入ってから受ける。
   // 延長で中央を越えた時刻の指名も、越えた位置でのラスト1答として受ける。
   validateMatch(state, now);
   const current = checkTimers(state, now);

@@ -176,7 +176,7 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
           制限時間を設ける
         </label>
         <label>
-          制限時間(分)。考え中・前進中に減り、発表中・投票中は止まります。時間切れ・端到達でラスト1答です。
+          制限時間(分)。考え中・通常前進中に減り、発表中・投票中は止まります。時間切れ時に劣勢側が前進中ならそのまま延長、それ以外の時間切れ・端到達ではラスト1答です。
           <input
             type="number"
             value={matchTimeLimitMinutes}

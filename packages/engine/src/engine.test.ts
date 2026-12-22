@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
+  activeTimerStart,
   createMatch,
   checkTimers,
   allowedResults,
   currentWriter,
   currentWriters,
   getMarkerPosition,
+  laneLeader,
   matchTimeLimitRemainingMs,
   nextArrivalTime,
+  nextBoundary,
   nextWakeTime,
   transition,
+  validateMatch,
 } from "./engine.js";
 import { IllegalTransitionError, type MatchState } from "./types.js";
 
@@ -737,10 +741,11 @@ describe("match time limit", () => {
     expect(match.advancingTeam).toBe("blue");
 
     // by t=10_000 blue has only pulled the marker back to ~54.44 — still on red's side of
-    // center — and budget is now exhausted exactly here. red's next writer nominates
-    // (last answer, always allowed) and loses the vote too: blue keeps pushing, still a comeback.
+    // center — and budget is now exhausted exactly here.
+    // 満了と同時に赤の次走者を指名できる。青がまだ劣勢なので延長投票になり、青の得票勝ちで押し返しが続く。
     match = transition(match, { type: "NOMINATE" }, 10_000); // frozen at 54.44
     expect(match.phase).toBe("voting");
+    expect(match.progress).toEqual({ kind: "overtime", comebackTeam: "blue" });
     match = transition(match, { type: "VOTE_RESULT", redVotes: 1, blueVotes: 5 }, 10_000);
     expect(match.phase).toBe("challenge_writing"); // not finished: blue is still lane-behind red
     expect(match.advancingTeam).toBe("blue");
@@ -932,12 +937,139 @@ describe.each(["red", "blue"] as const)("ラスト1答と延長（先答 %s）",
   }
   const nominate = { type: "NOMINATE" } as const;
 
+  // 先答側が4秒進み、通常投票で反転するか、同票後に相手が先答して中央へ戻す。
+  const position = (lead: number) => team === "red" ? 50 + lead : 50 - lead;
+  function comeback(limit = 6000, tie = false, audience = false) {
+    const vote = transition(answer(start(limit), team, 0), nominate, 4000);
+    const result = tie ? { type: "VOTE_RESULT", redVotes: 0, blueVotes: 0 } as const : win(other);
+    const next = audience ? close(vote, result.redVotes, result.blueVotes, 4000) : transition(vote, result, 4000);
+    return tie ? answer(next, other, 4000) : next;
+  }
+
+  it.each([[false, false], [false, true], [true, false], [true, true]])(
+    "押し返し中の満了では同じ軌道のまま延長する（同票後 %s、観客票 %s）", (tie, audience) => {
+      const moving = comeback(6000, tie, audience);
+      const before = structuredClone(moving);
+      expect(moving.phase).toBe(tie ? "tie_writing" : "challenge_writing");
+      expect(moving.progress.kind).toBe("regular");
+      expect(laneLeader(moving)).toBeNull();
+      expect(nextBoundary(moving)).toEqual({ kind: "time", atMs: 6000 });
+      expect(checkTimers(moving, 5999)).toBe(moving);
+      expect(matchTimeLimitRemainingMs(moving, 5999)).toBe(1);
+      expect(getMarkerPosition(moving, 5999)).toBeCloseTo(position(2.001), 9);
+      const overtime = checkTimers(moving, 6000);
+      expect(moving).toEqual(before);
+      expect(overtime).not.toBe(moving);
+      expect(overtime).toEqual({
+        ...before, phase: "challenge_writing", timeLimitElapsedMs: 6000,
+        progress: { kind: "overtime", comebackTeam: other },
+      });
+      validateMatch(overtime, 6000);
+      expect(activeTimerStart(overtime)).toBeNull();
+      expect(allowedResults(overtime)).toEqual([]);
+      expect(nextBoundary(overtime)).toEqual({ kind: "cross", atMs: 8001 });
+      for (const at of [6000, 6001, 7000, 8000]) {
+        expect(checkTimers(overtime, at)).toBe(overtime);
+        expect(getMarkerPosition(overtime, at)).toBeCloseTo(position((8000 - at) / 1000), 9);
+        expect(matchTimeLimitRemainingMs(overtime, at)).toBe(0);
+      }
+    },
+  );
+
+  it("遅れても満了と中央越えを順に処理し、操作より先に反映する", () => {
+    const moving = comeback();
+    const overtime = checkTimers(moving, 6000);
+    const last = checkTimers(overtime, 8001);
+    expect(last).toMatchObject({ progress: { kind: "last", cause: "time" }, winner: null,
+      movement: { status: "frozen", position: position(-0.001) } });
+    expect(nextWakeTime(last)).toBeNull();
+    for (const at of [6000, 6001, 7000, 8000, 8001, 999_999]) {
+      const direct = checkTimers(moving, at);
+      expect(direct).toEqual(at < 8001 ? overtime : last);
+      expect(checkTimers(direct, at)).toBe(direct);
+      expect(transition(moving, { type: "SET_TOPIC", topic: "訂正" }, at)).toEqual({ ...direct, topic: "訂正" });
+    }
+    const fast = transition(moving, { type: "SET_SPEED_MULTIPLIER", multiplier: 2 }, 7000);
+    expect(getMarkerPosition(fast, 7000)).toBe(position(1));
+    expect(fast.timeLimitElapsedMs).toBe(6000);
+    expect(matchTimeLimitRemainingMs(fast, 7501)).toBe(0);
+    expect(nextWakeTime(fast)).toBe(7501);
+  });
+
+  it("満了前に変えた速度のまま延長に入り、通常前進の消費を一度だけ計上する", () => {
+    const fast = transition(comeback(), { type: "SET_SPEED_MULTIPLIER", multiplier: 2 }, 5000);
+    expect(fast.timeLimitElapsedMs).toBe(5000);
+    expect(nextWakeTime(fast)).toBe(6000);
+    const overtime = checkTimers(fast, 6000);
+    expect(overtime.speedMultiplier).toBe(2);
+    expect(overtime.timeLimitElapsedMs).toBe(6000);
+    expect(getMarkerPosition(overtime, 6000)).toBe(position(1));
+    expect(getMarkerPosition(overtime, 6250)).toBe(position(0.5));
+    expect(nextBoundary(overtime)).toEqual({ kind: "cross", atMs: 6501 });
+  });
+
+  it.each([5999, 6000, 7000, 8000, 8001, 999_999])("指名とタイマーの先着順で投票が変わらない（%i ms）", at => {
+    const moving = comeback();
+    const vote = transition(moving, nominate, at);
+    expect(vote).toEqual(transition(checkTimers(moving, at), nominate, at));
+    expect(vote.phase).toBe("voting");
+    expect(vote.votingRoundId).toBe(moving.votingRoundId + 1);
+    expect(checkTimers(vote, 1_000_000)).toBe(vote);
+    expect(getMarkerPosition(vote, at)).toBeCloseTo(position((8000 - Math.min(at, 8001)) / 1000), 9);
+    if (at < 6000) {
+      expect(vote.progress.kind).toBe("regular");
+      return;
+    }
+    if (at > 8000) {
+      expect(vote.progress).toEqual({ kind: "last", cause: "time" });
+      expect(transition(vote, win(team), at).progress).toEqual({ kind: "overtime", comebackTeam: team });
+    } else {
+      expect(vote.progress).toEqual({ kind: "overtime", comebackTeam: other });
+      expect(allowedResults(transition(vote, win(team), at))).toEqual([team]);
+      const result = transition(vote, win(other), at);
+      if (at === 8000) expect(allowedResults(result)).toEqual([other]);
+      else expect(result.progress).toEqual(vote.progress);
+    }
+    const decision = close(vote, 0, 0, at);
+    const leader = laneLeader(vote);
+    expect(allowedResults(decision)).toEqual([leader ?? "draw"]);
+    expect(checkTimers(decision, 1_000_000)).toBe(decision);
+    expect(() => transition(decision, { type: "CONFIRM_MATCH_RESULT", result: leader ?? "draw",
+      decisionId: vote.decisionId }, at)).toThrow(IllegalTransitionError);
+    const end = confirm(decision, at);
+    expect(end.winner).toBe(leader);
+    expect(end.matchEndReason).toBe("time_limit");
+    expect(checkTimers(end, 1_000_000)).toBe(end);
+  });
+
+  it.each([8000, 8001])("通常時間内に中央に着くか越えたら満了で最後の投票を残す（%i ms）", limit => {
+    const last = checkTimers(comeback(limit), 999_999);
+    expect(last.progress).toEqual({ kind: "last", cause: "time" });
+    expect(getMarkerPosition(last, limit)).toBe(position((8000 - limit) / 1000));
+    const vote = transition(last, nominate, 999_999);
+    expect(vote.progress).toEqual(last.progress);
+    expect(allowedResults(close(vote, 0, 0, 999_999))).toEqual([limit === 8000 ? "draw" : other]);
+  });
+
+  it("満了前は補正後の軌道で優劣を判定し、同時なら満了を先に処理する", () => {
+    const correct = (lead: number) => ({ type: "CORRECT_MARKER_POSITION", position: position(lead) } as const);
+    const moving = answer(start(6000), team, 0);
+    const corrected = transition(moving, correct(-3), 5000);
+    const overtime = checkTimers(corrected, 6000);
+    expect(overtime.progress).toEqual({ kind: "overtime", comebackTeam: team });
+    expect(getMarkerPosition(overtime, 6000)).toBe(position(-2));
+    expect(checkTimers(transition(comeback(), correct(-1), 5000), 6000).progress.kind).toBe("last");
+    expect(transition(moving, correct(-3), 6000).progress).toEqual({ kind: "last", cause: "time" });
+    expect(transition(comeback(), correct(1), 6000).progress.kind).toBe("overtime");
+    expect(transition(comeback(), correct(-1), 6000).progress.kind).toBe("last");
+  });
 
   it("指名と発表完了を分け、誤操作・旧イベントを拒否する", () => {
     const thinking = start(5000);
     const first = { type: "NOMINATE_FIRST", team } as const;
     const complete = { type: "COMPLETE_FIRST_ANSWER" } as const;
     const presenting = transition(thinking, first, 1000);
+    expect(checkTimers(presenting, 99_000)).toBe(presenting);
     expect(matchTimeLimitRemainingMs(presenting, 99_000)).toBe(4000);
     expect(nextWakeTime(presenting)).toBeNull();
     expect(currentWriters(presenting).map(w => w.team)).toEqual([other]);
@@ -954,8 +1086,12 @@ describe.each(["red", "blue"] as const)("ラスト1答と延長（先答 %s）",
     let state = start(5000);
     if (tie) state = close(transition(answer(state, team, 0), nominate, 1000), 0, 0, 1000);
     expect(checkTimers(state, 4999)).toBe(state);
-    expect(checkTimers(state, 5000).progress.kind).toBe("lastChoose");
+    const lastChoose = checkTimers(state, 5000);
+    expect(lastChoose.progress.kind).toBe("lastChoose");
+    const presenting = transition(lastChoose, { type: "NOMINATE_FIRST", team }, 5000);
+    expect(presenting.progress).toEqual({ kind: "presenting", team, expired: true });
     const solo = answer(state, team, 5000);
+    for (const stopped of [lastChoose, presenting, solo]) expect(checkTimers(stopped, 99_000)).toBe(stopped);
     expect(currentWriters(solo)).toEqual([]);
     expect(solo.progress).toEqual({ kind: "lastAnswered", team });
     expect(solo.votingRoundId).toBe(Number(tie));
@@ -985,6 +1121,7 @@ describe.each(["red", "blue"] as const)("ラスト1答と延長（先答 %s）",
     if (limit === 50_000) cause = "both";
     if (limit === 49_999) cause = "time";
     expect(last.progress).toEqual({ kind: "last", cause });
+    expect(matchTimeLimitRemainingMs(last, 999_000)).toBe(limit === null ? null : Math.max(0, limit - 50_000));
     expect(nextWakeTime(last)).toBeNull();
     expect(checkTimers(last, 1_000_000)).toBe(last);
     const voting = transition(moving, nominate, 999_000);
@@ -995,6 +1132,8 @@ describe.each(["red", "blue"] as const)("ラスト1答と延長（先答 %s）",
       expect(confirm(decision, 999_000).matchEndReason).toBe(cause === "edge" ? "arrival" : "time_limit");
     }
     const back = transition(voting, win(other), 999_000);
+    expect(back.advancingTeam).toBe(other);
+    expect(back.movement).toMatchObject({ status: "advancing", direction: team === "red" ? -1 : 1 });
     expect(back.progress.kind).toBe(cause === "edge" ? "regular" : "overtime");
     expect(checkTimers(back, 999_000)).toBe(back);
   });

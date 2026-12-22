@@ -19,7 +19,7 @@ const begin = [{ type: "START_MATCH" }, first, complete];
 const close = roundId => ({ type: "CLOSE_VOTING", roundId });
 const open = roundId => ({ type: "OPEN_VOTING", roundId });
 
-async function session() {
+async function session(t) {
   const { room, storage, post } = fakeRoom();
   const local = createMatch(setup.config, setup.red, setup.blue, setup.topic);
   const { matchId, mcToken } = await (await post("", { display: toAudienceDisplay(local) })).json();
@@ -41,6 +41,11 @@ async function session() {
     publish() {}, onChange() {},
   });
   h.mc = makeController();
+  t?.after(() => {
+    h.mc.dispose();
+    socket.close();
+    voter.close();
+  });
   // 実 DO の入力キューと、応答からさらに送られるコマンドをすべて処理する。
   async function flush() {
     while (pending.length || socket.frames.length) {
@@ -116,9 +121,73 @@ async function session() {
         h.mc.dispose();
         h.mc = makeController();
       }
+      socket.close();
       socket = await connect(room);
       await resume();
     },
+  });
+}
+
+test("延長に直行しても投票ルームと観客は待機のまま、次の指名でだけ受付を開く", async t => {
+  const h = await session(t);
+  const { mc, commands, storage } = h;
+  await h.send(...begin);
+  h.now = 4000;
+  await h.send(nominate);
+  assert.equal(await h.vote("blue"), true);
+  await h.closeRound();
+  const before = structuredClone(storage.room);
+  const writes = storage.writes.length;
+  const count = commands.length;
+  await h.fire(6000, 6000);
+  assert.deepEqual(mc.state.progress, { kind: "overtime", comebackTeam: "blue" });
+  assert.equal(mc.state.votingRoundId, 1);
+  assert.equal(commands.length, count);
+  assert.deepEqual(storage.room, before);
+  assert.equal(storage.writes.length, writes);
+  assert.equal(h.audience().display.stage, "waiting");
+  const html = renderToStaticMarkup(createElement(PhaseView, { room: h.audience(), matchId: "room" }));
+  assert.match(html, /投票開始をお待ちください/);
+  assert.doesNotMatch(html, /button|延長|中央まで|\d+:\d\d/);
+  assert.equal(await h.vote("red"), false);
+  h.now = 7000;
+  await h.send(nominate);
+  assert.deepEqual(commands.slice(count), [open(2)]);
+  assert.equal(await h.vote("red"), true);
+  await h.closeRound();
+  assert.deepEqual(mc.state.progress.tally, { red: 1, blue: 0, source: "audience" });
+  assert.equal(mc.state.progress.cause, "overtime");
+  assert.equal(h.audience().display.stage, "decision");
+  assert.equal(h.audience().display.winner, null);
+  await h.send({ type: "CONFIRM_MATCH_RESULT", decisionId: mc.state.decisionId, result: "red" });
+  assert.equal(h.audience().display.winner, "red");
+  assert.equal(h.audience().display.endReason, "time_limit");
+});
+
+for (const next of [false, true]) {
+  test(`切断中に手入力で反転して延長に直行し、再接続で旧受付だけを閉じる（次の指名 ${next}）`, async t => {
+    const h = await session(t);
+    await h.send(...begin);
+    h.now = 4000;
+    await h.send(nominate);
+    h.disconnect();
+    await h.send({ type: "VOTE_RESULT", redVotes: 0, blueVotes: 1 });
+    await h.fire(6000, 6000);
+    assert.equal(h.mc.state.progress.kind, "overtime");
+    assert.deepEqual(h.commands, [open(1)]);
+    assert.equal(await h.vote("red"), true);
+    if (next) await h.send(nominate);
+    const local = h.mc.state;
+    await h.reconnect();
+    assert.equal(h.mc.state, local);
+    assert.equal(h.mc.state.advancingTeam, "blue");
+    assert.deepEqual(h.commands.slice(1).filter(c => c.type !== "SET_DISPLAY"), next ? [close(1), open(2)] : [close(1)]);
+    if (next) {
+      assert.deepEqual(h.storage.room.round, { id: 2, status: "open", tally: { red: 0, blue: 0 } });
+    } else {
+      assert.equal(h.storage.room.round.status, "closed");
+      assert.equal(await h.vote("blue"), false);
+    }
   });
 }
 
