@@ -28,7 +28,7 @@ export interface MatchConfig {
   matchTimeLimitMs: number | null;
 }
 
-/** マーカーの動き。サーバ権威: advancing中はstartTime+速度+方向のみを保持し、現在位置はクライアント側で補間する。 */
+/** マーカーの動き。MC ローカルの開始時刻・位置・速度・方向から補間する。 */
 export type MarkerMovement =
   | { status: "idle" }
   | {
@@ -67,7 +67,7 @@ export type Progress =
   | { kind: "decision"; cause: Boundary | "overtime"; tally: Tally; result: Result };
 
 export interface MatchState {
-  schemaVersion: 2;
+  schemaVersion: 3;
   phase: Phase;
   config: MatchConfig;
   teams: Record<TeamId, TeamRoster>;
@@ -99,8 +99,6 @@ export interface MatchState {
    * まだ誰も書き終えていなければnull。
    */
   currentAnswerer: Record<TeamId, string | null>;
-  /** 観客投票の現在ラウンドの集計。votingフェーズ開始のたびに0にリセットされる。 */
-  audienceVotes: Record<TeamId, number>;
   /** 投票ラウンドの識別子。votingフェーズに入るたびに+1。観客側の「このラウンドは投票済みか」判定に使う。 */
   votingRoundId: number;
   /** この試合のお題。1試合1お題固定（spec通り）だが、誤字修正のためSET_TOPICで訂正可能。 */
@@ -122,9 +120,7 @@ export type MatchEvent =
    */
   | { type: "NOMINATE" }
   | { type: "VOTE_RESULT"; redVotes: number; blueVotes: number }
-  /** previousTeamは同一投票ラウンド内で票を変更する場合に指定する（旧選択を取り消して新選択に付け替える）。 */
-  | { type: "AUDIENCE_VOTE_CAST"; team: TeamId; previousTeam?: TeamId }
-  | { type: "CLOSE_VOTING" }
+  | { type: "CLOSE_VOTING"; votingRoundId: number; redVotes: number; blueVotes: number }
   | { type: "SET_TOPIC"; topic: string }
   | { type: "SET_QR_VISIBLE"; visible: boolean }
   | { type: "SET_SPEED_MULTIPLIER"; multiplier: number }
@@ -135,13 +131,14 @@ export type MatchEvent =
    * createMatchと違いDOを作り直さないため、観客に配布済みのQRコードをそのまま使い続けられる
    * （spec: 1イベント内で複数試合をこなす運用では毎回QRを読ませ直すのは避けたい）。
    */
-  | {
-      type: "NEW_MATCH";
-      config: MatchConfig;
-      red: CreateTeamInput;
-      blue: CreateTeamInput;
-      topic: string;
-    };
+  | ({ type: "NEW_MATCH" } & MatchSetup);
+
+export interface MatchSetup {
+  config: MatchConfig;
+  red: CreateTeamInput;
+  blue: CreateTeamInput;
+  topic: string;
+}
 
 export class IllegalTransitionError extends Error {
   constructor(message: string) {

@@ -31,7 +31,9 @@ export interface DemoManifest {
   processes?: { pid?: number; log: string }[];
   recording?: RecordingManifest; output?: DemoOutput; error?: { stage: string; message: string };
 }
-export type StateExpectation = Partial<Pick<MatchState, 'phase' | 'advancingTeam' | 'defendingTeam' | 'votingRoundId' | 'audienceVotes' | 'topic' | 'winner'>> | ((state: MatchState) => boolean);
+// 旧デモの観測専用。MC ローカル進行用の観測への移行は別途行う。
+export type DemoState = MatchState & { audienceVotes: Record<TeamId, number> };
+export type StateExpectation = Partial<Pick<DemoState, 'phase' | 'advancingTeam' | 'defendingTeam' | 'votingRoundId' | 'topic' | 'winner' | 'audienceVotes'>> | ((state: MatchState) => boolean);
 export interface DemoActions {
   pages: Record<ScreenRole, Page>;
   match?: DemoMatch;

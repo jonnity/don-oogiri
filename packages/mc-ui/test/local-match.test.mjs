@@ -1,0 +1,533 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { canCorrectMarker, checkTimers, closeRound, createMatch, createRoom, matchTimeLimitRemainingMs,
+  openRound, toAudienceDisplay, transition } from "@don-oogiri/engine";
+import { createMatchController } from "../src/matchController.ts";
+import { createMatchClock } from "../src/matchClock.ts";
+import { getHotkeyActions, MatchControls } from "../src/MatchControls.tsx";
+import { MatchTimer } from "../src/MatchTimer.tsx";
+import { describeStatus } from "../src/MarkerBar.tsx";
+import { resolveLastMatchConfig, setLastMatchConfig, toMatchTimeLimitMs } from "../src/settings.ts";
+
+const request = {
+  config: { laneLength: 100, centerToEdgeMs: 60_000, matchTimeLimitMs: 180_000 },
+  red: { name: "赤", members: ["赤1", "赤2"] }, blue: { name: "青", members: ["青1", "青2"] }, topic: "お題",
+};
+const setup = () => createMatch(request.config, request.red, request.blue, request.topic);
+const empty = createRoom(toAudienceDisplay(setup()));
+const open = id => openRound(empty, id);
+const closed = id => closeRound(open(id), id);
+const start = { type: "START_MATCH" };
+const first = { type: "NOMINATE_FIRST", team: "red" };
+const complete = { type: "COMPLETE_FIRST_ANSWER" };
+const nominate = { type: "NOMINATE" };
+const manual = (redVotes, blueVotes) => ({ type: "VOTE_RESULT", redVotes, blueVotes });
+const confirm = (result, decisionId = 1) => ({ type: "CONFIRM_MATCH_RESULT", decisionId, result });
+const opening = roundId => ({ type: "OPEN_VOTING", roundId });
+const closing = roundId => ({ type: "CLOSE_VOTING", roundId });
+
+function harness(initial = setup()) {
+  const timers = new Map(), commands = [], published = [];
+  const h = { now: 0, sending: true, commands, published, timers };
+  const clock = createMatchClock(() => h.now);
+  const mc = createMatchController({
+    now: clock,
+    setTimer(cb, ms) { timers.set(cb, clock() + ms); return cb; },
+    clearTimer(id) { timers.delete(id); },
+    sendCommand(command) {
+      if (!h.sending) return false;
+      assert.doesNotMatch(JSON.stringify(command), /"[^"]*(Ms|Time|elapsed)[^"]*":/);
+      commands.push(command);
+      return true;
+    },
+    publish(state, sentAt) { published.push({ state, sentAt }); },
+    onChange() {},
+  });
+  mc.onConnectionChange(true);
+  if (initial) {
+    mc.onRoom(empty);
+    mc.adopt(initial);
+  }
+  return Object.assign(h, {
+    mc, send: (...events) => events.forEach(event => mc.dispatch(event)),
+    render: () => renderToStaticMarkup(createElement(MatchTimer, { state: mc.state, clock })),
+    fire(at, due = at) {
+      h.now = at;
+      const cb = [...timers].find(([, time]) => time === due)?.[0];
+      assert.ok(cb, '予約なし ' + due + ' / ' + [...timers.values()]);
+      timers.delete(cb);
+      cb();
+    },
+    due: () => [...timers.values()],
+  });
+}
+
+test("同じ時計で思考と前進だけを計時し、投影へ状態変化を送る", () => {
+  const h = harness();
+  h.now = 1000;
+  h.send(start);
+  assert.equal(h.mc.state.timeLimitElapsedMs, 0);
+  assert.match(h.render(), /3:00/);
+  assert.deepEqual(h.due(), [181000]);
+  h.now = 11000;
+  assert.match(h.render(), /2:50/);
+  h.send(first);
+  assert.deepEqual(h.due(), []);
+  h.now = 15000;
+  assert.match(h.render(), /2:50/);
+  h.send(complete);
+  assert.deepEqual(h.due(), [75000]);
+  h.now = 27500;
+  assert.match(h.render(), /2:38/);
+  h.send(nominate);
+  assert.equal(h.mc.state.timeLimitElapsedMs, 22500);
+  assert.deepEqual(h.commands, [opening(1)]);
+  h.mc.onRoom(open(1));
+  assert.deepEqual(h.due(), []);
+  h.now += 60000;
+  assert.match(h.render(), /2:38/);
+  assert.deepEqual(h.published.map(p => p.sentAt), [0, 1000, 11000, 15000, 27500]);
+  assert.equal(h.published.at(-1).state, h.mc.state);
+});
+
+test("時計は巻き戻らず、前に進んだ分は消費する", () => {
+  const samples = [5, 3, 4, 7, 90000];
+  const clock = createMatchClock(() => samples.shift());
+  assert.deepEqual(Array.from({ length: 5 }, clock), [5, 5, 5, 7, 90000]);
+});
+
+for (const moving of [false, true]) {
+  test(`早発火で同じ参照でも1件だけ再予約し、期限で止まる（前進 ${moving}）`, () => {
+    const h = harness();
+    h.send(start);
+    if (moving) h.send(first, complete);
+    const due = moving ? 60000 : 180000;
+    const before = h.mc.state;
+    h.fire(due - 1, due);
+    assert.equal(h.mc.state, before);
+    assert.deepEqual(h.due(), [due]);
+    h.fire(due);
+    assert.equal(h.mc.state.progress.kind, moving ? "last" : "lastChoose");
+    assert.notEqual(h.mc.state.phase, "finished");
+    assert.deepEqual(h.due(), []);
+  });
+}
+
+const short = { ...request, config: { ...request.config, centerToEdgeMs: 50000, matchTimeLimitMs: 5000 } };
+for (const delay of [0, 5000, "指名"]) {
+  test(`延長の中央越えは時間切れのラスト1答で停止（${delay}）`, () => {
+    const h = harness(null);
+    h.mc.onRoom(empty);
+    h.mc.create(short);
+    h.send(start, first, complete);
+    h.fire(10000, 5000);
+    assert.deepEqual(h.mc.state.movement, { status: "frozen", position: 55 });
+    assert.equal(h.mc.state.timeLimitElapsedMs, 5000);
+    assert.equal(h.mc.state.progress.kind, "last");
+    h.send(nominate);
+    h.mc.onRoom(open(1));
+    h.send(manual(0, 1));
+    h.mc.onRoom(closed(1));
+    assert.match(h.render(), /延長中/);
+    assert.deepEqual(h.due(), [15001]);
+    h.commands.length = 0;
+    if (delay === "指名") h.now = 15002;
+    else {
+      h.fire(15001 + delay, 15001);
+      assert.deepEqual(h.commands, []);
+      assert.deepEqual(h.due(), []);
+      assert.equal(h.mc.state.phase, "challenge_writing");
+      assert.equal(describeStatus(h.mc.state), "ラスト1答・時間切れ");
+      assert.match(h.render(), /0:00/);
+    }
+    h.send(nominate);
+    assert.equal(h.mc.state.phase, "voting");
+    assert.deepEqual(h.mc.state.progress, { kind: "last", cause: "time" });
+    assert.deepEqual(h.mc.state.movement, { status: "frozen", position: 49.999 });
+    assert.deepEqual(h.commands, [opening(2)]);
+    h.send(manual(0, 1));
+    assert.equal(h.mc.state.phase, "decision");
+    assert.equal(h.mc.state.winner, null);
+    h.send(confirm("blue"));
+    assert.equal(h.mc.state.phase, "finished");
+    assert.equal(h.mc.state.winner, "blue");
+  });
+}
+
+function voting() {
+  const h = harness();
+  h.send(start, first, complete, nominate);
+  h.mc.onRoom(open(1));
+  return h;
+}
+
+test("締切要求を重複させず、切断・5秒経過・送信失敗でやり直せる", () => {
+  const h = voting(), { mc } = h;
+  mc.requestClose();
+  mc.requestClose();
+  assert.equal(mc.closing, 1);
+  assert.deepEqual(h.commands, [opening(1), closing(1)]);
+  assert.deepEqual(getHotkeyActions(mc.state)[0].intent, { kind: "closeVoting" });
+  const controls = () => renderToStaticMarkup(createElement(MatchControls, {
+    state: mc.state, room: mc.room, enabled: true, roomReady: h.sending, closing: mc.closing,
+  }));
+  assert.match(controls(), /class="close-voting"[^>]*disabled="">締め切り中…/);
+  mc.onConnectionChange(false);
+  assert.equal(mc.closing, null);
+  assert.deepEqual(h.due(), []);
+  mc.onConnectionChange(true);
+  mc.requestClose();
+  h.fire(5000);
+  assert.equal(mc.closing, null);
+  assert.match(mc.lastError, /締切を確認できません/);
+  h.sending = false;
+  mc.requestClose();
+  assert.equal(mc.closing, null);
+  assert.match(mc.lastError, /接続していない/);
+  assert.match(controls(), /接続していない/);
+  h.sending = true;
+  mc.requestClose();
+  assert.equal(mc.closing, 1);
+  mc.onRoom(closed(1));
+  const after = mc.state;
+  assert.equal(after.phase, "tie_writing");
+  assert.equal(mc.closing, null);
+  mc.onRoom(closed(1));
+  assert.equal(mc.state, after);
+});
+
+test("手入力とリセットは保留を解除し、遅れた締切を適用しない", () => {
+  for (const event of [manual(1, 0), { type: "RESET_MATCH" }, { type: "NEW_MATCH", ...request }]) {
+    const { mc, send } = voting();
+    mc.requestClose();
+    send(event);
+    const state = mc.state;
+    assert.equal(mc.closing, null);
+    mc.onRoom(closed(1));
+    assert.equal(mc.state, state);
+    assert.equal(state.votingRoundId, 1);
+  }
+});
+
+test("作り直すまで開いていた受付を維持し、番号を引き継ぐ", () => {
+  const h = harness(null);
+  assert.throws(() => h.mc.create(request));
+  h.mc.onRoom(open(5));
+  assert.throws(() => h.mc.create({ ...request, config: { ...request.config, matchTimeLimitMs: "3" } }));
+  assert.equal(h.mc.state, null);
+  assert.deepEqual(h.due(), []);
+  assert.deepEqual(h.commands, []);
+  h.mc.create(request);
+  assert.deepEqual(h.commands, [closing(5)]);
+  h.send(start, first, complete, nominate);
+  assert.deepEqual(h.commands, [closing(5), opening(6)]);
+});
+
+test("adopt 前後の hello と公開、番号の巻き戻り拒否", () => {
+  const h = harness(null);
+  h.mc.onHello();
+  const state = setup();
+  h.mc.onRoom(empty);
+  h.mc.adopt(state);
+  h.mc.onHello();
+  assert.deepEqual(h.published, [null, state, state].map(state => ({ state, sentAt: 0 })));
+  const other = harness(null);
+  other.mc.onRoom(open(3));
+  other.mc.adopt(state);
+  assert.equal(other.mc.state, null);
+  assert.ok(other.mc.lastError);
+  assert.deepEqual(other.published, []);
+});
+
+test("古い受付の締切は重複させず、タイムアウト・切断後に再送する", () => {
+  const h = voting();
+  h.send(manual(1, 0));
+  h.mc.onRoom(open(1));
+  h.mc.onRoom(open(1));
+  assert.deepEqual(h.commands, [opening(1), closing(1)]);
+  h.fire(5000);
+  h.mc.onRoom(open(1));
+  assert.equal(h.commands.length, 3);
+  h.mc.onConnectionChange(false);
+  h.mc.onConnectionChange(true);
+  h.mc.onRoom(open(1));
+  assert.deepEqual(h.commands.slice(2).filter(c => c.type === "CLOSE_VOTING"), [closing(1), closing(1)]);
+});
+
+test("送信失敗時は開閉を保留せず、次の照合で旧締切→新受付を各1回送る", () => {
+  const h = voting();
+  h.sending = false;
+  h.send(manual(1, 0), nominate);
+  assert.deepEqual(h.due(), []);
+  h.sending = true;
+  h.commands.length = 0;
+  h.mc.onRoom(open(1));
+  h.mc.onRoom(closed(1));
+  assert.deepEqual(h.commands, [closing(1), opening(2)]);
+  h.fire(5000);
+  h.mc.onRoom(closed(1));
+  assert.deepEqual(h.commands.at(-1), opening(2));
+  assert.equal(h.commands.length, 3);
+  h.mc.onRoom(open(2));
+  assert.deepEqual(h.due(), []);
+});
+
+test("通信なしでも手入力で最後まで進め、表示の相違は再接続後に直す", () => {
+  const h = harness();
+  h.sending = false;
+  h.send(start, first, complete);
+  h.fire(60000);
+  h.send(nominate, manual(2, 0), confirm("red"));
+  assert.equal(h.mc.state.phase, "finished");
+  assert.deepEqual(h.commands, []);
+  h.sending = true;
+  h.mc.onRoom(empty);
+  assert.deepEqual(h.commands, [{ type: "SET_DISPLAY", display: toAudienceDisplay(h.mc.state) }]);
+});
+
+function mockSettings(t) {
+  const original = globalThis.window;
+  const saved = new Map([["donOogiri.matchId", "same"]]);
+  globalThis.window = { localStorage: {
+    getItem: (key) => saved.get(key) ?? null,
+    removeItem: key => saved.delete(key),
+    setItem: (key, value) => saved.set(key, value),
+  } };
+  t.after(() => {
+    if (original === undefined) delete globalThis.window;
+    else globalThis.window = original;
+  });
+  return saved;
+}
+
+
+test("補正の可否が画面とローカル進行で一致し、拒否時に予約・状態を変えない", () => {
+  const start = transition(setup(), { type: "START_MATCH" }, 0);
+  const present = transition(start, { type: "NOMINATE_FIRST", team: "red" }, 0);
+  const moving = transition(present, { type: "COMPLETE_FIRST_ANSWER" }, 0);
+  const nominate = state => transition(state, { type: "NOMINATE" }, 0);
+  const close = state => transition(state, { type: "CLOSE_VOTING", votingRoundId: state.votingRoundId, redVotes: 0, blueVotes: 0 }, 0);
+  const vote = nominate(moving);
+  const tie = close(vote);
+  const last = checkTimers(moving, 100000);
+  const decision = close(nominate(last));
+  const overtime = transition(nominate({ ...last, progress: { kind: "last", cause: "both" },
+    timeLimitElapsedMs: 180000 }), { type: "VOTE_RESULT", redVotes: 0, blueVotes: 1 }, 0);
+  for (const state of [setup(), start, present, moving, vote, tie, last, nominate(last), decision,
+    checkTimers(tie, 180000), overtime, nominate(overtime), checkTimers(overtime, 999999)]) {
+    const h = harness(state);
+    const before = [...h.timers], commands = [...h.commands];
+    h.send({ type: "CORRECT_MARKER_POSITION", position: 55 });
+    assert.equal(h.mc.lastError === null, canCorrectMarker(state));
+    if (!canCorrectMarker(state)) {
+      assert.equal(h.mc.state, state);
+      assert.deepEqual([...h.timers], before);
+      assert.deepEqual(h.commands, commands);
+    } else {
+      assert.equal(h.mc.state.votingRoundId, state.votingRoundId);
+    }
+  }
+});
+
+for (const enabled of [true, false]) {
+  test(`保存設定（${enabled ? "5分" : "オフ"}）で次試合・リセット・再開始・再接続`, t => {
+    const saved = mockSettings(t);
+    const settings = { teamSize: 3, edgeToEdgeSeconds: 120, timeLimitEnabled: enabled, matchTimeLimitMinutes: 5 };
+    setLastMatchConfig(settings);
+    const loaded = resolveLastMatchConfig();
+    assert.deepEqual(loaded, settings);
+    const matchTimeLimitMs = loaded.timeLimitEnabled ? toMatchTimeLimitMs(loaded.matchTimeLimitMinutes) : null;
+    const body = { ...request, config: { ...request.config, matchTimeLimitMs } };
+    const h = harness(null), { mc, send } = h;
+    mc.onRoom(empty);
+    mc.create(body);
+    function check(remaining, text) {
+      assert.equal(mc.state.config.matchTimeLimitMs, enabled ? 300000 : null);
+      assert.equal(matchTimeLimitRemainingMs(mc.state, h.now), enabled ? remaining : null);
+      assert.equal(h.render(), enabled && text ? `<p class="match-timer">${text}</p>` : "");
+    }
+    check(300000, "5:00");
+    for (const type of ["RESET_MATCH", "NEW_MATCH"]) {
+      send(start, first, complete);
+      h.now += 12500;
+      check(287500, "4:48");
+      send(nominate);
+      const id = mc.state.votingRoundId;
+      mc.onConnectionChange(false);
+      h.now += 60000;
+      mc.onConnectionChange(true);
+      assert.deepEqual(h.commands.slice(-2), [{ type: "SET_DISPLAY", display: empty.display }, opening(id)]);
+      check(287500, "4:48");
+      mc.onRoom(open(id));
+      send(manual(2, 1));
+      mc.onRoom(closed(id));
+      check(287500, "4:48");
+      h.fire(h.now + 60000, h.now + 47500);
+      assert.equal(mc.state.progress.kind, "last");
+      check(240000, "4:00");
+      send(nominate);
+      mc.onRoom(closed(id + 1));
+      check(240000, "4:00");
+      send(confirm("red", mc.state.decisionId));
+      assert.equal(mc.state.matchEndReason, "arrival");
+      check(240000, "");
+      send(type === "NEW_MATCH" ? { type, ...body } : { type });
+      assert.equal(mc.state.votingRoundId, id + 1);
+      check(300000, "5:00");
+    }
+    send(start);
+    check(300000, "5:00");
+    assert.equal(saved.get("donOogiri.matchId"), "same");
+  });
+}
+
+test("思考期限にタイマーと操作のどちらが先着しても、裁定と追加指名が競合しない", () => {
+  for (const timerFirst of [false, true]) {
+    const h = harness(), { mc, send } = h;
+    send(start);
+    h.now = 180000;
+    if (timerFirst) h.fire(h.now);
+    send(first);
+    assert.equal(mc.state.progress.expired, true);
+    send(complete);
+    for (const decisionId of [undefined, null, 0]) {
+      send({ ...confirm("draw"), decisionId });
+      assert.ok(mc.lastError);
+    }
+    send(nominate, confirm("draw"));
+    assert.ok(mc.lastError);
+    assert.equal(mc.state.phase, "voting");
+    send(manual(2, 2), confirm("draw"));
+    assert.deepEqual(mc.state.progress.tally, { red: 2, blue: 2, source: "manual" });
+    assert.ok(mc.lastError);
+    send(confirm("draw", 2));
+    assert.equal(mc.state.phase, "finished");
+  }
+});
+
+test("単独裁定はリセット・次試合後に過去の世代を拒否する", () => {
+  const h = harness(), { mc, send } = h;
+  let previous;
+  for (const result of ["red", "blue", "draw"]) {
+    send(start);
+    h.now += 180000;
+    send({ ...first, team: "blue" }, complete);
+    assert.equal(mc.state.votingRoundId, 0);
+    const event = confirm(result, mc.state.decisionId);
+    if (previous) {
+      send(previous);
+      assert.ok(mc.lastError);
+    }
+    send(event);
+    assert.equal(mc.state.winner, result === "draw" ? null : result);
+    send(nominate);
+    assert.ok(mc.lastError);
+    previous = event;
+    send(result === "red" ? { type: "RESET_MATCH" } : { type: "NEW_MATCH", ...request });
+    assert.equal(mc.state.decisionId, event.decisionId);
+  }
+});
+
+test("発表済みの通知が戻る前に投票を始めても、待機表示を受付より先に送る", () => {
+  const h = harness();
+  h.send(start);
+  h.fire(180000);
+  h.send(first, complete, nominate);
+  assert.deepEqual(h.commands.map(c => c.display?.stage ?? c.type), ["lastAnswered", "waiting", "OPEN_VOTING"]);
+});
+
+test("前の締切の確認が遅れても、新しい締切の5秒待ちは解除しない", () => {
+  const h = voting();
+  h.send(manual(1, 0), nominate);
+  h.mc.requestClose();
+  h.mc.onRoom(closed(1));
+  h.mc.onRoom(open(2));
+  assert.equal(h.mc.closing, 2);
+  h.fire(5000);
+  assert.equal(h.mc.closing, null);
+  assert.match(h.mc.lastError, /締切を確認できません/);
+});
+
+test("未確認の受付では前ラウンドの票を表示せず、手入力を案内する", () => {
+  const h = voting();
+  h.send(manual(1, 0), nominate);
+  const html = renderToStaticMarkup(createElement(MatchControls, {
+    state: h.mc.state, room: h.mc.room, enabled: true, roomReady: false, closing: null,
+  }));
+  assert.doesNotMatch(html, /現在の集計/);
+  assert.match(html, /受付を開始できていません/);
+  assert.match(html, /票数の手入力は使えます/);
+  assert.match(html, /class="close-voting"[^>]*disabled/);
+});
+
+test("受付の開始が送信成功・応答なしなら5秒ごとに再送し、3回で諦めて手入力を案内する", () => {
+  const h = voting();
+  h.send(manual(1, 0));
+  h.mc.onRoom(closed(1));
+  h.commands.length = 0;
+  h.send(nominate);
+  assert.deepEqual(h.commands, [opening(2)]);
+  // サーバーが拒否して error だけ返した場合など、部屋の更新が来ないまま5秒経つ。
+  h.fire(5000);
+  assert.deepEqual(h.commands, [opening(2), opening(2)]);
+  assert.equal(h.mc.lastError, null);
+  h.fire(10000);
+  assert.deepEqual(h.commands, [opening(2), opening(2), opening(2)]);
+  h.fire(15000);
+  assert.equal(h.commands.length, 3);
+  assert.deepEqual(h.due(), []);
+  assert.match(h.mc.lastError, /受付を開始できませんでした.*手入力/);
+  // 部屋の更新が来ても諦めた番号は再送しない。再接続で改めて試す。
+  h.mc.onRoom(closed(1));
+  assert.equal(h.commands.length, 3);
+  h.mc.onConnectionChange(false);
+  h.mc.onConnectionChange(true);
+  const opens = () => h.commands.filter(c => c.type === "OPEN_VOTING").length;
+  assert.deepEqual(h.commands.at(-1), opening(2));
+  assert.equal(opens(), 4);
+  h.mc.onRoom(open(2));
+  assert.deepEqual(h.due(), []);
+  assert.equal(opens(), 4);
+});
+
+test("途中で受付が確認できれば再送を止める", () => {
+  const h = voting();
+  h.send(manual(1, 0));
+  h.mc.onRoom(closed(1));
+  h.commands.length = 0;
+  h.send(nominate);
+  h.fire(5000);
+  assert.equal(h.commands.length, 2);
+  h.mc.onRoom(open(2));
+  assert.deepEqual(h.due(), []);
+  assert.equal(h.commands.length, 2);
+  assert.equal(h.mc.lastError, null);
+});
+
+test("受付開始の待ち中に投票を抜けたら、待ち切れても失敗を案内しない", () => {
+  const h = voting();
+  h.send(manual(1, 0));
+  h.mc.onRoom(closed(1));
+  h.send(nominate);
+  h.fire(5000);
+  h.fire(10000);
+  h.send(manual(1, 0));
+  h.fire(15000);
+  assert.notEqual(h.mc.state.phase, "voting");
+  assert.equal(h.mc.lastError, null);
+});
+
+test("期限が setTimeout の上限を超えても、上限で予約して早発火後に再予約する", () => {
+  const max = 2 ** 31 - 1;
+  const h = harness(null);
+  h.mc.onRoom(empty);
+  h.mc.create({ ...request, config: { ...request.config, matchTimeLimitMs: 1e10 } });
+  h.send(start);
+  assert.deepEqual(h.due(), [max]);
+  const before = h.mc.state;
+  h.fire(max);
+  assert.equal(h.mc.state, before);
+  assert.deepEqual(h.due(), [2 * max]);
+});

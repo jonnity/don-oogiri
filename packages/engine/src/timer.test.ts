@@ -17,18 +17,6 @@ it("開始直後は消費量が0で、思考の10秒を消費する", () => {
   expect(matchTimeLimitRemainingMs(state, 11_000)).toBe(170_000);
 });
 
-it("旧形式で消費量が欠けても、開始前と開始直後だけ0として読む", () => {
-  for (const state of [createMatch(config, red, blue, "お題"), start()]) {
-    const legacy = JSON.parse(JSON.stringify(state));
-    delete legacy.schemaVersion;
-    delete legacy.progress;
-    delete legacy.decisionId;
-    delete legacy.timeLimitElapsedMs;
-    expect(matchTimeLimitRemainingMs(legacy, 11_000)).toBe(180_000);
-    expect(legacy).not.toHaveProperty("timeLimitElapsedMs");
-  }
-});
-
 it.each([undefined, "180000", 0, -1, NaN, Infinity, -Infinity])(
   "不正な制限時間 %s で作成・次試合を受理しない",
   (value) => {
@@ -53,7 +41,7 @@ it("前進中・投票中は不明な消費量を0に戻さず、加算や時間
     const stopped = { ...voting, timeLimitElapsedMs: value as number };
     expect(() => matchTimeLimitRemainingMs(moving, 23_500)).toThrow(IllegalTransitionError);
     expect(() => transition(moving, { type: "NOMINATE" }, 23_500)).toThrow(IllegalTransitionError);
-    expect(() => transition(stopped, { type: "CLOSE_VOTING" }, 99_000)).toThrow(IllegalTransitionError);
+    expect(() => transition(stopped, { type: "CLOSE_VOTING", votingRoundId: voting.votingRoundId, redVotes: 0, blueVotes: 0 }, 99_000)).toThrow(IllegalTransitionError);
   }
 });
 
@@ -95,35 +83,9 @@ it("速度変更と位置補正で前進区間を分割しても実時間を一�
   }
 });
 
-it.each([180_000, null])("累積が欠落した旧形式の表示は拒否せず、不明・オフ・開始前0を区別する（制限 %s）", (limit) => {
-  const cfg = { ...config, matchTimeLimitMs: limit };
-  const setup = createMatch(cfg, red, blue, "お題");
-  const started = transition(setup, { type: "START_MATCH" }, 1000);
-  const moving = transition(transition(started, { type: "NOMINATE_FIRST", team: "red" }, 11_000),
-    { type: "COMPLETE_FIRST_ANSWER" }, 11_000);
-  const voting = transition(moving, { type: "NOMINATE" }, 23_500);
-  const drop = (s: MatchState) => {
-    const copy = JSON.parse(JSON.stringify(s));
-    delete copy.schemaVersion;
-    delete copy.progress;
-    delete copy.decisionId;
-    delete copy.timeLimitElapsedMs;
-    return copy;
-  };
-  for (const s of [setup, started]) {
-    expect(readTimerDisplay(drop(s), 5000)).toEqual(
-      limit === null ? { kind: "off" } : { kind: "known", remainingMs: 180_000 },
-    );
-  }
-  for (const s of [moving, voting]) {
-    expect(readTimerDisplay(drop(s), 23_500)).toEqual(limit === null ? { kind: "off" } : { kind: "unknown" });
-  }
-  // 破損値は従来どおり拒否（サーバー判定の厳密な経路は変えない）
-  if (limit !== null) {
-    expect(() => readTimerDisplay({ ...moving, timeLimitElapsedMs: NaN }, 23_500))
-      .toThrow(IllegalTransitionError);
-  }
-  expect(() => matchTimeLimitRemainingMs(drop(moving), 23_500)).toThrow(IllegalTransitionError);
+it("制限なしはオフ、壊れた消費量は拒否する", () => {
+  expect(readTimerDisplay(createMatch({ ...config, matchTimeLimitMs: null }, red, blue, ""), 0)).toEqual({ kind: "off" });
+  expect(() => readTimerDisplay({ ...advance(), timeLimitElapsedMs: NaN }, 23_500)).toThrow(IllegalTransitionError);
 });
 
 it("思考・前進とも残り時間の厳密値と表示値を境界の前後で揃える", () => {

@@ -43,7 +43,7 @@ function JoinForm({ onJoin }: { onJoin: (matchId: string) => void }) {
 }
 
 function MatchView({ matchId }: { matchId: string }) {
-  const { state, status, lastVoteAck, sendVote } = useAudienceSocket(
+  const { room, status, lastVoteAck, sendVote } = useAudienceSocket(
     SERVER_URL,
     matchId,
     VOTER_ID,
@@ -53,8 +53,8 @@ function MatchView({ matchId }: { matchId: string }) {
     <main className="app">
       <h1>ドン大喜利 観客投票</h1>
       {status !== "open" && <p className="connection-status">接続: {status}...</p>}
-      {state ? (
-        <PhaseView state={state} matchId={matchId} lastVoteAck={lastVoteAck} onVote={sendVote} />
+      {room ? (
+        <PhaseView room={room} matchId={matchId} lastVoteAck={lastVoteAck} onVote={sendVote} />
       ) : (
         <p>試合の情報を読み込み中...</p>
       )}

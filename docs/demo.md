@@ -1,5 +1,7 @@
 # PR用デモ動画
 
+> 録画用の状態確認はMCローカル進行に未対応です。以下の手順では、MC・投影の試合状態をサーバーから取得できず、シナリオが停止します。
+
 WSL2 Linuxで実際のWorkers/DO・WebSocket・React UIを使って撮影する。MC操作卓・投影画面・観客スマホをPlaywright Chromiumの独立contextで操作し、2560×1080 / 25fps / H.264 / 音声なしのMP4にする。Tauri、Windowsブラウザ、DISPLAY、WSLg、Xvfbは不要。CIの録画処理は追加していない。
 
 ## 初回セットアップ
@@ -60,6 +62,8 @@ UIに触るPRでは、変更内容を見せる `e2e/demo/scenarios/pr-<N>-<内�
 
 **1spec = 1test = 1動画**。`test.only`、skip、複数test、0test、retryは成功扱いにしない。configは選択したspecだけを実行し、worker1・retry0・headless Chromiumを使う。fixtureは `../fixtures` からimportする。
 
+以下の例は旧通信形式を前提とするため、MCローカル進行では動作しない。
+
 ```ts
 import { test } from '../fixtures';
 
@@ -86,9 +90,9 @@ test('変更された操作を見せる', async ({ demo }) => {
 
 共通操作は `createMatch / joinAudience / startMatch / nominateFirst / completeFirstAnswer / nominate / waitForProgress / vote / changeVote / closeVoting / expectState / hold`。`pages.mc / projection / audience` でPR固有のUI操作・検証もできる。試合作成フォームの人数は両チーム同数1〜3人。`expectState` は部分的な状態かpredicateを受け、HTTP・WS・対応するUI表示を待つ。`hold`は映像を読むためだけの0〜5000ms/回の待機で、状態待機の代用にしない。
 
-ゲーム進行や投票をAPIで直接投入しない。観客の投票済み表示は楽観的なので、投票操作は操作前からのACKとaccepted=true、サーバ集計、MC表示も待つ。vote変更では旧票を取り消した総数を確認する。通常の同票はtie_writing。最後・延長の同票は勝敗確認中となり、中央なら引き分け。voterIdや投票済みstorageを消して票を増やさない。マーカー・到達判定は常にサーバ権威。
+ゲーム進行や投票をAPIで直接投入しない。観客の投票済み表示は楽観的なので、投票操作は操作前からのACKとaccepted=true、サーバ集計、MC表示も待つ。vote変更では旧票を取り消した総数を確認する。通常の同票はtie_writing。最後・延長の同票は勝敗確認中となり、中央なら引き分け。voterIdや投票済みstorageを消して票を増やさない。試合の進行・到達判定はMC操作卓で行い、サーバーが投票の受付・集計と観客向け表示の中継を担当する。
 
-`issue-10-overtime` は通常同票から時間切れ、最後の指名と投票、延長の中央越えまでを確認する。自動遷移は `waitForProgress` でWSを先に待ち、その後にHTTPと3画面を照合する。`issue-10-edge` は端到達から手入力と確認取消、`issue-10-solo` は投票なしの裁定、`issue-10-both` は追加指名と投票変更を扱う。先答側の発表後は回答完了、後攻・阻止側は1回の指名で投票する。集計と勝敗確定を分け、確認中は投影・観客に候補や勝者が出ないことを確認する。
+`issue-10-overtime` の確認範囲は、通常同票から時間切れ、延長の中央越えでラスト1答に止まり、最後の指名・投票とMCの確定で決着するまで。既存シナリオはこの進行に未対応。`issue-10-edge` は端到達から手入力と確認取消、`issue-10-solo` は投票なしの裁定、`issue-10-both` は追加指名と投票変更を扱う。先答側の発表後は回答完了、後攻・阻止側は1回の指名で投票する。集計と勝敗確定を分け、確認中は投影・観客に候補や勝者が出ないことを確認する。
 
 録画開始の黒→白校正と作成前の待機カードはfixture専用ページで、アプリに遷移する前だけ表示する。実アプリのDOM、HTTP、WebSocket、時刻を偽装しない。黒ページのload・screenshot完了後、録画と同じscreencastのフレーム到着を監視する。黒判定内の微小な明度変化とscreenshotで再描画を促し、1秒以上にわたるフレーム到着を確認してから白へ切り替える（到着待ちは最大10秒、確認した長さをcalibration.blackFrameSpanMsへ保存）。白の描画もscreenshotで促す。3録画の校正境界PTSとNode時刻で開始を補正し、共通本編長へtrimする。本編終了時刻を記録した後、3ページそれぞれでscreenshotによる強制描画と300ms待機を行い、contextを閉じる前に末尾フレームを確保する。この待機は本編長に含めない。校正往復100ms超・境界不明・1秒超の末尾不足等はエラーにする。ラベルの高さ40px、列幅1120/960/480px（スマホの縦横比維持）。成功後も動画を再生して同期と読みやすさを確認する。
 

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import type { CreateMatchRequest } from "@don-oogiri/engine";
+import type { MatchSetup } from "@don-oogiri/engine";
 import {
   resolveLastMatchConfig,
   resolveParticipantRoster,
@@ -9,7 +9,7 @@ import {
 } from "./settings.js";
 
 interface SetupFormProps {
-  onCreate: (req: CreateMatchRequest) => void;
+  onCreate: (req: MatchSetup) => void;
   isSubmitting: boolean;
   /** 進行中セッションの途中から次の試合を作る場合に渡す。未指定なら（＝最初の試合作成）キャンセルボタンは出さない。 */
   onCancel?: () => void;
@@ -74,6 +74,7 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!topic.trim()) {
       alert("お題を入力してください");
       return;
