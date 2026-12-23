@@ -1,5 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent, type MouseEvent, type RefObject } from "react";
 import type { MatchSetup } from "@don-oogiri/engine";
+import { PasteRosterDialog } from "./PasteRosterDialog.js";
+import { applyPaste, type PasteAction } from "./rosterPaste.js";
 import {
   resolveLastMatchConfig,
   resolveParticipantRoster,
@@ -50,6 +52,22 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
     lastConfig?.matchTimeLimitMinutes ?? DEFAULT_MATCH_TIME_LIMIT_MINUTES,
   );
   const [roster, setRoster] = useState(() => resolveParticipantRoster());
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const pasteTrigger = useRef<HTMLButtonElement>(null);
+
+  function handlePaste(action: PasteAction) {
+    const result = applyPaste(roster, action, setRoster, setParticipantRoster);
+    if (result !== "rejected") setPasteOpen(false);
+    return result;
+  }
+
+  // ダイアログが連打の1回目で閉じた後、2回目が背面の削除や送信に届くのを防ぐ。
+  function guardPasteDoubleClick(e: MouseEvent<HTMLFormElement>) {
+    if (e.detail > 1 && document.activeElement === pasteTrigger.current) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
 
   function handleTeamSizeChange(size: number) {
     setTeamSize(size);
@@ -106,8 +124,13 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
     });
   }
 
-  return (
-    <form onSubmit={handleSubmit} className="setup-form">
+  const form = (
+    <form
+      onSubmit={handleSubmit}
+      className="setup-form"
+      onMouseDownCapture={guardPasteDoubleClick}
+      onClickCapture={guardPasteDoubleClick}
+    >
       <h2>試合作成</h2>
       <fieldset>
         <legend>お題</legend>
@@ -124,6 +147,8 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
         roster={roster}
         onAdd={handleAddToRoster}
         onRemove={handleRemoveFromRoster}
+        onOpenPaste={() => setPasteOpen(true)}
+        pasteTrigger={pasteTrigger}
       />
       <fieldset>
         <legend>チームの人数</legend>
@@ -198,19 +223,28 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
       </div>
     </form>
   );
+
+  return (
+    <>
+      {form}
+      {pasteOpen && <PasteRosterDialog roster={roster} trigger={pasteTrigger} onAction={handlePaste} />}
+    </>
+  );
 }
 
 interface ParticipantRosterProps {
   roster: string[];
   onAdd: (name: string) => void;
   onRemove: (name: string) => void;
+  onOpenPaste: () => void;
+  pasteTrigger: RefObject<HTMLButtonElement>;
 }
 
 /**
  * 事前登録した参加者名のプール。メンバー欄はこのdatalistを参照するのでtype-ahead選択できる
  * （自由入力も引き続き可能）。roster自体はlocalStorageに保存され、試合をまたいで使い回す。
  */
-function ParticipantRoster({ roster, onAdd, onRemove }: ParticipantRosterProps) {
+function ParticipantRoster({ roster, onAdd, onRemove, onOpenPaste, pasteTrigger }: ParticipantRosterProps) {
   const [newName, setNewName] = useState("");
 
   function handleAdd() {
@@ -237,10 +271,13 @@ function ParticipantRoster({ roster, onAdd, onRemove }: ParticipantRosterProps) 
           追加
         </button>
       </div>
+      <button type="button" className="participant-roster__paste" ref={pasteTrigger} onClick={onOpenPaste}>
+        複数行を貼り付け
+      </button>
       {roster.length > 0 && (
         <ul className="participant-roster__list">
-          {roster.map((name) => (
-            <li key={name} className="participant-roster__item">
+          {roster.map((name, i) => (
+            <li key={`${i}:${name}`} className="participant-roster__item">
               {name}
               <button type="button" onClick={() => onRemove(name)}>
                 削除
@@ -250,8 +287,8 @@ function ParticipantRoster({ roster, onAdd, onRemove }: ParticipantRosterProps) 
         </ul>
       )}
       <datalist id={PARTICIPANT_ROSTER_DATALIST_ID}>
-        {roster.map((name) => (
-          <option key={name} value={name} />
+        {roster.map((name, i) => (
+          <option key={`${i}:${name}`} value={name} />
         ))}
       </datalist>
     </fieldset>
