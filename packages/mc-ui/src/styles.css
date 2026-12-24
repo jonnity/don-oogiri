@@ -693,6 +693,22 @@ fieldset,
   min-width: 0;
 }
 
+/* 指名の下の段に置く「ラスト1答なしで確定」。指名と区別するため中立の控えめな見た目にする。 */
+.actions__skip {
+  flex-basis: 100%;
+  min-width: 0;
+  text-align: left;
+}
+
+.actions__skip > button {
+  margin: 0;
+  max-width: 100%;
+  white-space: normal;
+  font-size: inherit;
+  background: transparent;
+  border: 1px solid #888;
+}
+
 .result-dialog {
   box-sizing: border-box;
   width: min(28rem, 92vw);
