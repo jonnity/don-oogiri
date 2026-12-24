@@ -21,7 +21,7 @@ import {
   setStoredMatchId,
 } from "./settings.js";
 import { SetupForm } from "./SetupForm.js";
-import { TopicWarnings } from "./TopicList.js";
+import { TopicListView, TopicWarnings } from "./TopicList.js";
 import type { PasteAction, PasteResult } from "./rosterPaste.js";
 import {
   appendTopics, createTopicSuccess, EMPTY_TOPIC_LIST, isCreated, restore,
@@ -266,6 +266,7 @@ export function App() {
                 </div>
                 <div className="app-layout__side">
                   {canOperate && <OpsPanel state={state} onSend={sendEvent} />}
+                  <TopicListView items={topics.items} loadError={topicLoadError} />
                 </div>
               </div>
             ) : (

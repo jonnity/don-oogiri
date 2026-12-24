@@ -15,7 +15,7 @@ import { PasteTopicContent } from "../src/PasteTopicDialog.tsx";
 import { PasteRosterContent } from "../src/PasteRosterDialog.tsx";
 import { swallowFollowUpClicks } from "../src/followUpGuard.ts";
 import { applyPaste, parsePaste, reviewPaste } from "../src/rosterPaste.ts";
-import { TopicList, TopicWarnings } from "../src/TopicList.tsx";
+import { TopicList, TopicListView, TopicWarnings } from "../src/TopicList.tsx";
 import { appendTopics, createTopicSuccess, isAdopted, isCreated, markUsed, pickTopic, restore, summarize } from "../src/topicList.ts";
 import { readTopicList, writeTopicList } from "../src/topicStorage.ts";
 import { resolveLastMatchConfig, resolveParticipantRoster, setLastMatchConfig, setParticipantRoster, toMatchTimeLimitMs } from "../src/settings.ts";
@@ -1158,4 +1158,47 @@ test("お題一括 連打対策が名簿の貼り付けダイアログ（#23）�
   // 旧い document リスナーによる連打対策と、確定ボタン側の detail 判定は持たない。
   assert.ok(!list.includes("document.addEventListener"));
   assert.ok(!topic.includes("e.detail < 2"));
+});
+
+test("お題リスト 閲覧のみ（#28）", async t => {
+  mockSettings(t);
+  const view = p => renderToStaticMarkup(createElement(TopicListView, { items: sample.items, loadError: null, ...p }));
+  const count = (html, re) => (html.match(re) ?? []).length;
+  // T1 ready: 登録順・使用済み・次のお題
+  const ready = view({});
+  assert.match(ready, /お題リスト（3 件・使用済み 1）/);
+  assert.ok(ready.indexOf("1.") < ready.indexOf("2.") && ready.indexOf("2.") < ready.indexOf("3."));
+  assert.equal(count(ready, /使用済み<\/span>/g), 1);
+  assert.equal(count(ready, /topic-list__row--used/g), 1);
+  assert.equal(count(ready, /次のお題/g), 1);
+  const lis = ready.split("<li").slice(1);
+  assert.match(lis[0], /topic-list__row--used/);
+  assert.match(lis[0], /使用済み/);
+  assert.match(lis[1], /次のお題/);
+  assert.doesNotMatch(lis[0] + lis[2], /次のお題/);
+  // T2 操作なし
+  for (const re of [/<button/, /このお題にする/, /戻す/, /複数行を貼り付け/, /role="alert"/, / id="/]) {
+    assert.doesNotMatch(ready, re);
+  }
+  // T3 empty / 全使用済み
+  const empty = view({ items: [] });
+  assert.match(empty, /お題は登録されていません/);
+  assert.match(empty, /（0 件・使用済み 0）/);
+  assert.doesNotMatch(empty, /次のお題/);
+  const allUsed = view({ items: [item(1, "甲", true)] });
+  assert.doesNotMatch(allUsed, /次のお題/);
+  assert.equal(count(allUsed, /使用済み<\/span>/g), 1);
+  // T4 error
+  for (const loadError of ["invalid", "unavailable"]) {
+    const html = view({ loadError });
+    assert.equal(count(html, /お題リストを読み込めないため、一覧は表示できません。/g), 1);
+    assert.doesNotMatch(html, /<details|role="alert"/);
+  }
+  // T5 配置（ソース検査）
+  const { readFileSync } = await import("node:fs");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const side = app.slice(app.indexOf("app-layout__side"));
+  assert.ok(side.includes("<TopicListView"));
+  assert.ok(side.includes("items={topics.items}"));
+  assert.ok(side.includes("loadError={topicLoadError}"));
 });
