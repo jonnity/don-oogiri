@@ -1,4 +1,4 @@
-import { EMPTY_TOPIC_LIST, type TopicListData, type TopicRead } from "./topicList.js";
+import { EMPTY_TOPIC_LIST, type TopicListData, type TopicRead } from "./topicListModel.js";
 
 const TOPIC_LIST_KEY = "donOogiri.topicList";
 

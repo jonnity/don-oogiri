@@ -3,7 +3,7 @@ import type { MatchState, McCommand } from "@don-oogiri/engine";
 import { createMatchClock } from "./matchClock.js";
 import { createMatchController } from "./matchController.js";
 import { openProjectionChannel, type ProjectionChannel } from "./projectionChannel.js";
-import { isAdopted } from "./topicList.js";
+import { isAdopted } from "./topicListModel.js";
 import { useRoomSocket } from "./useRoomSocket.js";
 
 export function useLocalMatch(baseUrl: string, matchId: string | null, mcToken: string | null) {

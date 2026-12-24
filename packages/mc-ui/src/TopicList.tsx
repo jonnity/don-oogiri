@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { PasteTopicDialog } from "./PasteTopicDialog.js";
 import type { PasteAction, PasteResult } from "./rosterPaste.js";
-import { pickTopic, summarize, type TopicId, type TopicItem, type TopicLoadError, type TopicPick } from "./topicList.js";
+import { pickTopic, summarize, type TopicId, type TopicItem, type TopicLoadError, type TopicPick } from "./topicListModel.js";
 
 export interface TopicListProps {
   items: readonly TopicItem[];

@@ -16,7 +16,7 @@ import { PasteRosterContent } from "../src/PasteRosterDialog.tsx";
 import { swallowFollowUpClicks } from "../src/followUpGuard.ts";
 import { applyPaste, parsePaste, reviewPaste } from "../src/rosterPaste.ts";
 import { TopicList, TopicListView, TopicWarnings } from "../src/TopicList.tsx";
-import { appendTopics, createTopicSuccess, isAdopted, isCreated, markUsed, pickTopic, restore, summarize } from "../src/topicList.ts";
+import { appendTopics, createTopicSuccess, isAdopted, isCreated, markUsed, pickTopic, restore, summarize } from "../src/topicListModel.ts";
 import { readTopicList, writeTopicList } from "../src/topicStorage.ts";
 import { resolveLastMatchConfig, resolveParticipantRoster, setLastMatchConfig, setParticipantRoster, toMatchTimeLimitMs } from "../src/settings.ts";
 

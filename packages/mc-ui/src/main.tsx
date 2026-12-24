@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { App } from "./App.js";
 import { ProjectionView } from "./ProjectionView.js";
 import "./styles.css";
-import "./topicList.css";
+import "./TopicList.css";
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
