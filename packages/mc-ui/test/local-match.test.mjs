@@ -11,6 +11,11 @@ import { MatchTimer } from "../src/MatchTimer.tsx";
 import { describeStatus, MarkerBar } from "../src/MarkerBar.tsx";
 import { readProjectionSnapshot } from "../src/projectionChannel.ts";
 import { SetupForm } from "../src/SetupForm.tsx";
+import { PasteTopicContent } from "../src/PasteTopicDialog.tsx";
+import { parsePaste, reviewPaste } from "../src/rosterPaste.ts";
+import { TopicList, TopicWarnings } from "../src/TopicList.tsx";
+import { appendTopics, createTopicSuccess, isAdopted, isCreated, markUsed, pickTopic, restore, summarize } from "../src/topicList.ts";
+import { readTopicList, writeTopicList } from "../src/topicStorage.ts";
 import { resolveLastMatchConfig, setLastMatchConfig, toMatchTimeLimitMs } from "../src/settings.ts";
 
 const request = {
@@ -639,4 +644,291 @@ test("期限が setTimeout の上限を超えても、上限で予約して早�
   h.fire(max);
   assert.equal(h.mc.state, before);
   assert.deepEqual(h.due(), [2 * max]);
+});
+
+// ---- お題リスト（#25）----
+const item = (id, text, used = false) => ({ id, text, used });
+const list = (...items) => ({ version: 1, nextId: items.length + 1, items });
+const rowsOf = (...names) => names.map(name => ({ name, included: true }));
+const spyStore = () => {
+  const calls = { update: [], save: [] };
+  return { calls, update: next => calls.update.push(next), save: next => calls.save.push(next) };
+};
+const sample = list(item(1, "甲", true), item(2, "乙"), item(3, "甲"));
+
+test("お題リスト T1 貼り付けの解析と確定", () => {
+  assert.deepEqual(parsePaste("　甲 \r\n\r乙\n 1. A\t B "), ["甲", "乙", "1. A\t B"]);
+  assert.deepEqual(parsePaste(" \t\n\n"), []);
+  const cases = [
+    // [現在, 行, 承認, 期待結果, 追加後の本文]
+    [list(), rowsOf("甲", "乙"), false, "added", ["甲", "乙"]],
+    [list(item(1, "甲")), rowsOf("乙", "甲"), false, "rejected", null],
+    [list(item(1, "甲", true)), rowsOf("甲"), false, "rejected", null],
+    [list(item(1, "甲")), rowsOf("乙", "甲"), true, "added", ["甲", "乙", "甲"]],
+    [list(), rowsOf("丙", "丙", "丙"), false, "rejected", null],
+    [list(), rowsOf("丙", "丙", "丙"), true, "added", ["丙", "丙", "丙"]],
+    [list(), [{ name: "甲", included: false }], false, "rejected", null],
+    [list(), [{ name: "  ", included: true }], true, "rejected", null],
+    [list(), [], false, "rejected", null],
+  ];
+  for (const [current, rows, approved, expected, texts] of cases) {
+    const s = spyStore();
+    const before = JSON.stringify(current);
+    assert.equal(appendTopics(current, { type: "confirm", rows, approved }, s.update, s.save), expected);
+    assert.equal(JSON.stringify(current), before);
+    if (expected === "added") {
+      assert.equal(s.calls.update.length, 1);
+      assert.equal(s.calls.save.length, 1);
+      assert.equal(s.calls.update[0], s.calls.save[0]);
+      const next = s.calls.save[0];
+      assert.deepEqual(next.items.map(r => r.text), texts);
+      assert.equal(next.items.length - current.items.length, rows.filter(r => r.included).length);
+      assert.equal(next.nextId, current.nextId + (next.items.length - current.items.length));
+      assert.equal(new Set(next.items.map(r => r.id)).size, next.items.length);
+      assert.ok(next.items.slice(current.items.length).every((r, i) => r.id === current.nextId + i && !r.used));
+    } else {
+      assert.deepEqual([s.calls.update.length, s.calls.save.length], [0, 0]);
+    }
+  }
+  const s = spyStore();
+  assert.equal(appendTopics(list(), { type: "cancel" }, s.update, s.save), "cancelled");
+  assert.deepEqual([s.calls.update.length, s.calls.save.length], [0, 0]);
+  // 確認後に既存リストへ同文が増えた場合は再判定で拒否される
+  const stale = rowsOf("甲");
+  assert.equal(appendTopics(list(), { type: "confirm", rows: stale, approved: false }, s.update, s.save), "added");
+  assert.equal(appendTopics(list(item(1, "甲")), { type: "confirm", rows: stale, approved: false }, s.update, s.save), "rejected");
+  assert.equal(s.calls.save.length, 1);
+  // #23 の判定と同じ関数を共用している
+  assert.deepEqual(reviewPaste(["甲"], rowsOf("甲"), false).duplicates, ["甲"]);
+});
+
+test("お題リスト T2 永続化", t => {
+  const saved = mockSettings(t);
+  assert.deepEqual(readTopicList(), { kind: "ok", data: { version: 1, nextId: 1, items: [] } });
+  assert.equal(saved.has("donOogiri.topicList"), false);
+  assert.equal(writeTopicList(sample), true);
+  assert.equal(saved.get("donOogiri.topicList"), '{"version":1,"nextId":4,"items":[{"id":1,"text":"甲","used":true},{"id":2,"text":"乙","used":false},{"id":3,"text":"甲","used":false}]}');
+  assert.deepEqual(readTopicList(), { kind: "ok", data: sample });
+  const bad = [
+    "{", "null", "[]", '{"version":2,"nextId":1,"items":[]}', '{"version":1,"nextId":1}',
+    '{"version":1,"nextId":1,"items":[{"id":1,"text":"甲","used":false}]}',
+    '{"version":1,"nextId":3,"items":[{"id":1,"text":"甲","used":false},{"id":1,"text":"乙","used":false}]}',
+    '{"version":1,"nextId":3,"items":[{"id":1,"text":"","used":false}]}',
+    '{"version":1,"nextId":3,"items":[{"id":1,"text":" 甲","used":false}]}',
+    '{"version":1,"nextId":3,"items":[{"id":1,"text":"甲\\n乙","used":false}]}',
+    '{"version":1,"nextId":3,"items":[{"id":1,"text":"甲","used":"no"}]}',
+    '{"version":1,"nextId":3,"items":[{"id":0,"text":"甲","used":false}]}',
+    '{"version":1,"nextId":1.5,"items":[]}',
+  ];
+  for (const raw of bad) {
+    saved.set("donOogiri.topicList", raw);
+    assert.deepEqual(readTopicList(), { kind: "invalid" }, raw);
+    assert.equal(saved.get("donOogiri.topicList"), raw);
+  }
+  const roster = '["山田"]';
+  saved.set("donOogiri.participantRoster", roster);
+  writeTopicList(sample);
+  assert.equal(saved.get("donOogiri.participantRoster"), roster);
+  // 例外
+  const original = globalThis.window.localStorage;
+  globalThis.window.localStorage = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("quota"); } };
+  assert.deepEqual(readTopicList(), { kind: "unavailable" });
+  assert.equal(writeTopicList(sample), false);
+  globalThis.window.localStorage = original;
+  assert.equal(writeTopicList(sample), true);
+});
+
+test("お題リスト T3 選択と印", () => {
+  assert.deepEqual(summarize([]), { total: 0, used: 0, remaining: 0, next: null });
+  assert.deepEqual(summarize([item(1, "甲", true)]), { total: 1, used: 1, remaining: 0, next: null });
+  const s = summarize(sample.items);
+  assert.deepEqual([s.total, s.used, s.remaining, s.next.id, s.next.text], [3, 1, 2, 2, "乙"]);
+  assert.deepEqual(summarize([item(1, "a"), item(2, "b", true), item(3, "c")]).next.id, 1);
+  assert.deepEqual(pickTopic(s.next), { id: 2, text: "乙" });
+  // 連打しても同じ
+  assert.deepEqual(pickTopic(summarize(sample.items).next), pickTopic(summarize(sample.items).next));
+  // 乙で成功すると ID 2 だけが変わる
+  const afterOtsu = markUsed(sample, { id: 2, text: "乙" }, "乙");
+  assert.deepEqual(afterOtsu.items.map(r => [r.id, r.used]), [[1, true], [2, true], [3, false]]);
+  const s2 = summarize(afterOtsu.items);
+  assert.deepEqual([s2.remaining, s2.next.id, s2.next.text], [1, 3, "甲"]);
+  // ID 3 を手選択して成功しても ID 2 が次
+  const afterThree = markUsed(sample, { id: 3, text: "甲" }, "甲");
+  assert.deepEqual(afterThree.items.map(r => r.used), [true, false, true]);
+  assert.equal(summarize(afterThree.items).next.id, 2);
+  // 復帰は順序を保ち1件だけ
+  const back = restore(sample, 1);
+  assert.deepEqual(back.items.map(r => [r.id, r.used]), [[1, false], [2, false], [3, false]]);
+  assert.equal(summarize(back.items).next.id, 1);
+  // 変化なしは同じ参照
+  assert.equal(restore(sample, 2), sample);
+  assert.equal(restore(sample, 99), sample);
+  assert.equal(markUsed(sample, { id: 1, text: "甲" }, "甲"), sample);
+  assert.equal(markUsed(sample, { id: 99, text: "甲" }, "甲"), sample);
+  assert.equal(markUsed(sample, { id: 2, text: "乙" }, "別"), sample);
+  assert.equal(markUsed(sample, { id: 2, text: "甲" }, "甲"), sample);
+});
+
+test("お題リスト T4 作成経路", () => {
+  const made = (data = sample) => {
+    const s = spyStore();
+    let current = data;
+    const update = next => { current = next; s.update(next); };
+    return { s, get current() { return current; }, update };
+  };
+  // 初回: adopt 成功
+  {
+    const h = harness(null);
+    h.mc.onRoom(empty);
+    const local = setup();
+    h.mc.adopt(local);
+    assert.equal(isAdopted(local, h.mc.state, h.mc.lastError), true);
+    const m = made();
+    const success = createTopicSuccess({ id: 2, text: "乙" }, "乙", () => m.current, m.update, m.s.save);
+    success("乙");
+    success("乙");
+    assert.equal(m.s.calls.save.length, 1);
+    assert.equal(m.current.items[1].used, true);
+  }
+  // 初回: 古い番号で拒否
+  {
+    const h = harness(null);
+    h.mc.onRoom(openRound(empty, 5));
+    const local = setup();
+    h.mc.adopt(local);
+    assert.equal(isAdopted(local, h.mc.state, h.mc.lastError), false);
+  }
+  // 次試合
+  {
+    const h = harness();
+    const prev = h.mc.state;
+    h.send({ type: "NEW_MATCH", ...request, topic: "乙" });
+    assert.equal(isCreated(prev, h.mc.state, h.mc.lastError, "乙"), true);
+    const bad = harness();
+    const before = bad.mc.state;
+    bad.send({ type: "NEW_MATCH", ...request, topic: "乙" });
+    bad.send({ type: "START_MATCH" });
+    const mid = bad.mc.state;
+    bad.send({ type: "NEW_MATCH", ...request, topic: "乙" });
+    assert.notEqual(before, mid);
+    assert.equal(isCreated(mid, bad.mc.state, bad.mc.lastError, "丙"), false);
+    assert.equal(isCreated(null, null, null, "乙"), false);
+    const same = harness();
+    assert.equal(isCreated(same.mc.state, same.mc.state, null, "お題"), false);
+  }
+  // 次試合の不正設定: 状態は同一参照のまま lastError が立つ
+  {
+    const h = harness();
+    h.send(start);
+    const prev = h.mc.state;
+    h.send({ type: "NEW_MATCH", ...request, config: { ...request.config, centerToEdgeMs: -1 }, topic: "乙" });
+    assert.equal(isCreated(prev, h.mc.state, h.mc.lastError, "乙"), h.mc.state !== prev && h.mc.lastError === null);
+  }
+  // 状態なし
+  {
+    const h = harness(null);
+    h.send({ type: "NEW_MATCH", ...request, topic: "乙" });
+    assert.equal(isCreated(null, h.mc.state, h.mc.lastError, "乙"), false);
+  }
+  // 作り直し: 成功と部屋なし
+  {
+    const h = harness(null);
+    h.mc.onRoom(empty);
+    const prev = h.mc.state;
+    h.mc.create({ ...request, topic: "乙" });
+    assert.equal(isCreated(prev, h.mc.state, h.mc.lastError, "乙"), true);
+    const none = harness(null);
+    assert.throws(() => none.mc.create({ ...request, topic: "乙" }));
+    assert.equal(isCreated(null, none.mc.state, none.mc.lastError, "乙"), false);
+  }
+  // 保存失敗でも更新は行われ、本文が違えば無更新
+  {
+    const m = made();
+    createTopicSuccess({ id: 2, text: "乙" }, "乙", () => m.current, m.update, () => { throw new Error("quota"); });
+    const ok = createTopicSuccess({ id: 2, text: "乙" }, "乙", () => m.current, m.update, m.s.save);
+    ok("丙");
+    ok("乙");
+    assert.equal(m.s.calls.save.length, 0);
+    const none = made();
+    createTopicSuccess(null, "乙", () => none.current, none.update, none.s.save)("乙");
+    assert.equal(none.s.calls.save.length, 0);
+  }
+});
+
+test("お題リスト T5 描画", t => {
+  mockSettings(t);
+  const noop = () => {};
+  const props = { onPick: noop, onAppend: () => "added", onRestore: noop, isSubmitting: false, loadError: null };
+  const render = p => renderToStaticMarkup(createElement(TopicList, { ...props, items: sample.items, selectedId: null, ...p }));
+  const ready = render({});
+  assert.match(ready, /残り 2 件/);
+  assert.match(ready, /お題リスト（3 件・使用済み 1）/);
+  assert.equal(ready.match(/複数行を貼り付け（お題）/g).length, 1);
+  assert.match(ready, /aria-label="1件目を未使用に戻す"/);
+  assert.match(ready, /aria-label="2件目をこのお題にする"/);
+  assert.doesNotMatch(ready, /aria-label="1件目をこのお題にする"/);
+  assert.match(ready, /<button type="button">次のお題<\/button>/);
+  assert.match(render({ selectedId: 2 }), /選択中/);
+  const none = render({ items: [] });
+  assert.match(none, /未使用のお題はありません/);
+  assert.match(none, /disabled=""[^>]*>次のお題/);
+  assert.match(none, /お題は登録されていません/);
+  assert.match(render({ items: [item(1, "甲", true)] }), /未使用のお題はありません/);
+  assert.match(render({ isSubmitting: true }), /disabled=""[^>]*>次のお題/);
+  // 警告は折りたたみ（details）の外・SetupFormの外に出す。閉じた状態でも、フォーム非表示でも見える。
+  const warn = p => renderToStaticMarkup(createElement(TopicWarnings, { saveWarning: false, loadError: null, ...p }));
+  assert.match(warn({ saveWarning: true }), /お題リストを保存できません。再起動すると今回の変更は失われます/);
+  assert.match(warn({ loadError: "invalid" }), /読み取れない/);
+  assert.match(warn({ loadError: "unavailable" }), /読み込めない/);
+  assert.equal(warn({}), "");
+  for (const p of [{ loadError: "invalid", items: [] }, { loadError: "unavailable", items: [] }, {}]) {
+    assert.doesNotMatch(render(p), /role="alert"|保存できません|読み取れない|読み込めない/);
+  }
+  assert.doesNotMatch(renderToStaticMarkup(createElement(SetupForm, { isSubmitting: false, topicLoadError: "invalid" })), /読み取れない/);
+  const ids = [...ready.matchAll(/ id="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(new Set(ids).size, ids.length);
+  // SetupForm: 手入力欄・作成ボタンは残り、リスト未指定でも描画できる
+  const form = renderToStaticMarkup(createElement(SetupForm, { isSubmitting: false, topics: sample.items }));
+  assert.match(form, /placeholder="例: 意外な二刀流"/);
+  assert.match(form, /次のお題/);
+  assert.match(form, /試合を作成/);
+  assert.match(renderToStaticMarkup(createElement(SetupForm, { isSubmitting: true })), /作成中\.\.\./);
+  assert.match(renderToStaticMarkup(createElement(SetupForm, { isSubmitting: false })), /お題は登録されていません/);
+  // 貼り付け: 入力段・確認段
+  const content = draft => renderToStaticMarkup(createElement(PasteTopicContent, {
+    topics: ["甲"], draft, rejected: false, onChange: noop, onAction: noop }));
+  const input = content({ step: "input", text: "" });
+  assert.match(input, /貼り付けるお題（1行に1題）/);
+  assert.match(input, /内容を確認/);
+  assert.doesNotMatch(input, /この内容で追加/);
+  const review = content({ step: "review", text: "", approved: false, rows: rowsOf("甲", "丙", "丙") });
+  assert.match(review, /追加対象: 3件/);
+  assert.match(review, /重複するお題: 甲、丙/);
+  assert.match(review, /重複するお題も追加する/);
+  assert.match(review, /disabled=""[^>]*>この内容で追加/);
+  assert.match(review, /aria-label="3行目のお題"/);
+  assert.doesNotMatch(review, /貼り付けるお題/);
+  const approved = content({ step: "review", text: "", approved: true, rows: rowsOf("甲", "丙", "丙") });
+  assert.doesNotMatch(approved, /disabled=""[^>]*>この内容で追加/);
+  assert.match(content({ step: "review", text: "", approved: false, rows: rowsOf("") }), /お題が空です/);
+  assert.match(content({ step: "review", text: "", approved: false, rows: [] }), /追加対象: 0件/);
+});
+
+test("お題リスト T6 隔離と手入力", t => {
+  mockSettings(t);
+  // 一覧操作は試合へ何も送らない: 純関数は更新先の spy だけを呼ぶ
+  const h = harness();
+  const sent = h.commands.length, published = h.published.length;
+  const s = spyStore();
+  appendTopics(sample, { type: "confirm", rows: rowsOf("丙"), approved: false }, s.update, s.save);
+  pickTopic(sample.items[1]);
+  restore(sample, 1);
+  createTopicSuccess({ id: 2, text: "乙" }, "乙", () => sample, s.update, s.save)("乙");
+  assert.equal(h.commands.length, sent);
+  assert.equal(h.published.length, published);
+  // 手入力と選択で、同じ本文なら試合の状態は同じ
+  const manualState = createMatch(request.config, request.red, request.blue, "乙");
+  const pickedState = createMatch(request.config, request.red, request.blue, pickTopic(sample.items[1]).text);
+  assert.deepEqual(manualState, pickedState);
+  assert.doesNotMatch(JSON.stringify(toAudienceDisplay(pickedState)), /"id":2|used|nextId/);
 });

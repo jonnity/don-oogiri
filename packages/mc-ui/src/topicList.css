@@ -1,0 +1,124 @@
+.topic-list-wrap {
+  min-width: 0;
+  margin-top: 0.5rem;
+}
+
+.topic-list__next {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.topic-list__next button {
+  margin: 0;
+}
+
+.topic-list {
+  min-width: 0;
+  margin-top: 0.5rem;
+}
+
+.topic-list > button {
+  margin: 0.5rem 0;
+}
+
+.topic-list__rows {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.topic-list__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 0.5rem;
+  min-width: 0;
+}
+
+.topic-list__no {
+  flex-shrink: 0;
+}
+
+.topic-list__text {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: calc(100% - 2rem);
+  overflow-wrap: anywhere;
+}
+
+.topic-list__row--used .topic-list__text {
+  color: #777;
+}
+
+.topic-list__badge {
+  font-size: 0.8rem;
+  border: 1px solid #999;
+  border-radius: 999px;
+  padding: 0 0.5rem;
+}
+
+.topic-list__row button {
+  margin: 0;
+}
+
+.paste-topic {
+  box-sizing: border-box;
+  width: min(36rem, 92vw);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.paste-topic label,
+.paste-topic textarea {
+  min-width: 0;
+}
+
+.paste-topic textarea {
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.paste-topic__rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.paste-topic__rows li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.paste-topic__rows li > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.paste-topic input[type="checkbox"] {
+  display: inline-block;
+  width: auto;
+  margin-right: 0.25rem;
+}
+
+.paste-topic__rows li > input:not([type="checkbox"]) {
+  flex: 1;
+  min-width: 0;
+}
+
+.paste-topic__warning {
+  overflow-wrap: anywhere;
+}
+
+.paste-topic .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}

@@ -3,6 +3,7 @@ import type { MatchState, McCommand } from "@don-oogiri/engine";
 import { createMatchClock } from "./matchClock.js";
 import { createMatchController } from "./matchController.js";
 import { openProjectionChannel, type ProjectionChannel } from "./projectionChannel.js";
+import { isAdopted } from "./topicList.js";
 import { useRoomSocket } from "./useRoomSocket.js";
 
 export function useLocalMatch(baseUrl: string, matchId: string | null, mcToken: string | null) {
@@ -11,7 +12,7 @@ export function useLocalMatch(baseUrl: string, matchId: string | null, mcToken: 
   const sender = useRef<(command: McCommand) => boolean>(() => false);
   const projection = useRef<ProjectionChannel | null>(null);
   const [pending, setPending] = useState<{
-    baseUrl: string; matchId: string; state: MatchState;
+    baseUrl: string; matchId: string; state: MatchState; onAdopted?: () => void;
   } | null>(null);
 
   // セッションごとに1つ。WS の再接続では試合も時計も作り直さない。
@@ -32,6 +33,7 @@ export function useLocalMatch(baseUrl: string, matchId: string | null, mcToken: 
   useEffect(() => {
     if (pending && waiting && room) {
       controller.adopt(pending.state);
+      if (isAdopted(pending.state, controller.state, controller.lastError)) pending.onAdopted?.();
       setPending(null);
     }
   }, [pending, waiting, room, controller]);

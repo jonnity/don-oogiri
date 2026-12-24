@@ -7,9 +7,20 @@ import {
   setParticipantRoster,
   toMatchTimeLimitMs,
 } from "./settings.js";
+import { TopicList } from "./TopicList.js";
+import type { PasteAction, PasteResult } from "./rosterPaste.js";
+import { pickTopic, type TopicId, type TopicItem, type TopicLoadError, type TopicPick } from "./topicList.js";
 
-interface SetupFormProps {
-  onCreate: (req: MatchSetup) => void;
+interface SetupFormTopicProps {
+  topics?: readonly TopicItem[];
+  onAppendTopics?: (action: PasteAction) => PasteResult;
+  onRestoreTopic?: (id: TopicId) => void;
+  topicLoadError?: TopicLoadError;
+}
+
+interface SetupFormProps extends SetupFormTopicProps {
+  /** pick はお題リストから選んだ行（MC 内だけで使い、試合には渡さない）。 */
+  onCreate: (req: MatchSetup, pick: TopicPick | null) => void;
   isSubmitting: boolean;
   /** 進行中セッションの途中から次の試合を作る場合に渡す。未指定なら（＝最初の試合作成）キャンセルボタンは出さない。 */
   onCancel?: () => void;
@@ -30,11 +41,21 @@ function resizeMembers(members: string[], size: number): string[] {
   return Array.from({ length: size }, (_, i) => members[i] ?? "");
 }
 
-export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) {
+const NO_TOPICS: readonly TopicItem[] = [];
+const REJECT_TOPICS = (): PasteResult => "rejected";
+
+export function SetupForm({
+  onCreate, isSubmitting, onCancel,
+  topics = NO_TOPICS,
+  onAppendTopics = REJECT_TOPICS,
+  onRestoreTopic = () => {},
+  topicLoadError = null,
+}: SetupFormProps) {
   // ゲームのコンフィグのように、前回試合作成時に使った値を次回のデフォルトにする
   // （メンバー名・お題は毎回入力し直すものなのでここには含めない。参加者一覧は別途roster管理）。
   const [lastConfig] = useState(() => resolveLastMatchConfig());
   const [topic, setTopic] = useState("");
+  const [selectedId, setSelectedId] = useState<TopicId | null>(null);
   const [teamSize, setTeamSize] = useState<number>(lastConfig?.teamSize ?? DEFAULT_TEAM_SIZE);
   const [redMembers, setRedMembers] = useState(() =>
     emptyMembers(lastConfig?.teamSize ?? DEFAULT_TEAM_SIZE),
@@ -94,6 +115,9 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
       return;
     }
     setLastMatchConfig({ teamSize, edgeToEdgeSeconds, timeLimitEnabled, matchTimeLimitMinutes });
+    // 選んだ未使用行の本文と送信本文が完全一致するときだけ、使用済みの印の対象にする。
+    const row = topics.find((r) => r.id === selectedId && !r.used);
+    const pick = row && row.text === topic.trim() ? pickTopic(row) : null;
     onCreate({
       config: {
         laneLength: LANE_LENGTH,
@@ -103,7 +127,7 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
       red: { name: "赤", members: redMembers },
       blue: { name: "青", members: blueMembers },
       topic: topic.trim(),
-    });
+    }, pick);
   }
 
   return (
@@ -115,10 +139,25 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
           お題
           <input
             value={topic}
-            onChange={(e) => setTopic(e.target.value)}
+            onChange={(e) => {
+              setTopic(e.target.value);
+              setSelectedId(null);
+            }}
             placeholder="例: 意外な二刀流"
           />
         </label>
+        <TopicList
+          items={topics}
+          selectedId={selectedId}
+          onPick={(pick) => {
+            setTopic(pick.text);
+            setSelectedId(pick.id);
+          }}
+          onAppend={onAppendTopics}
+          onRestore={onRestoreTopic}
+          isSubmitting={isSubmitting}
+          loadError={topicLoadError}
+        />
       </fieldset>
       <ParticipantRoster
         roster={roster}
