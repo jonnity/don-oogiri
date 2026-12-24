@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { canCorrectMarker, checkTimers, closeRound, createMatch, createRoom, matchTimeLimitRemainingMs,
+import { canCorrectMarker, checkTimers, closeRound, createMatch, createRoom, getSkipCandidate, matchTimeLimitRemainingMs,
   openRound, toAudienceDisplay, transition } from "@don-oogiri/engine";
 import { createMatchController } from "../src/matchController.ts";
 import { createMatchClock } from "../src/matchClock.ts";
-import { getHotkeyActions, MatchControls } from "../src/MatchControls.tsx";
+import { getHotkeyActions, MatchControls, sendOnce, submitResult } from "../src/MatchControls.tsx";
 import { MatchTimer } from "../src/MatchTimer.tsx";
 import { describeStatus, MarkerBar } from "../src/MarkerBar.tsx";
 import { readProjectionSnapshot } from "../src/projectionChannel.ts";
@@ -266,7 +266,7 @@ for (const delay of [0, 5000, "指名"]) {
     h.send(manual(0, 1));
     assert.equal(h.mc.state.phase, "decision");
     assert.equal(h.mc.state.winner, null);
-    h.send(confirm("blue"));
+    h.send(confirm("blue", h.mc.state.decisionId));
     assert.equal(h.mc.state.phase, "finished");
     assert.equal(h.mc.state.winner, "blue");
   });
@@ -395,7 +395,8 @@ test("通信なしでも手入力で最後まで進め、表示の相違は再�
   h.sending = false;
   h.send(start, first, complete);
   h.fire(60000);
-  h.send(nominate, manual(2, 0), confirm("red"));
+  h.send(nominate, manual(2, 0));
+  h.send(confirm("red", h.mc.state.decisionId));
   assert.equal(h.mc.state.phase, "finished");
   assert.deepEqual(h.commands, []);
   h.sending = true;
@@ -1158,6 +1159,214 @@ test("お題一括 連打対策が名簿の貼り付けダイアログ（#23）�
   // 旧い document リスナーによる連打対策と、確定ボタン側の detail 判定は持たない。
   assert.ok(!list.includes("document.addEventListener"));
   assert.ok(!topic.includes("e.detail < 2"));
+});
+
+// ---- ラスト1答なしで確定（#24） ----
+
+const skipEvent = c => ({ type: "CONFIRM_WITHOUT_LAST_ANSWER", decisionId: c.decisionId, result: c.result });
+const noop = () => {};
+function renderControls(state, props = {}) {
+  return renderToStaticMarkup(createElement(MatchControls, {
+    state, room: empty, onSend: noop, onCloseVoting: noop, closing: null, roomReady: true, enabled: true, ...props,
+  }));
+}
+/** 先答 team が start の制限・倍率で止まるまで進めた MC。 */
+function stopped(team, limit, at) {
+  const config = { laneLength: 100, centerToEdgeMs: 50_000, matchTimeLimitMs: limit };
+  const h = harness(createMatch(config, request.red, request.blue, request.topic));
+  h.send(start, { type: "NOMINATE_FIRST", team }, complete);
+  h.fire(at, at);
+  return h;
+}
+
+for (const [name, team, limit, at, reason, winnerText] of [
+  ["赤の端到達", "red", null, 50_000, "端到達（ラスト1答なし）", "端まで押し込んだ 🔴 赤 の勝ち"],
+  ["青の端到達", "blue", null, 50_000, "端到達（ラスト1答なし）", "端まで押し込んだ 🔵 青 の勝ち"],
+  ["赤の優勢満了", "red", 30_000, 30_000, "時間切れ（ラスト1答なし）", "停止位置で優勢な 🔴 赤 の勝ち"],
+  ["青の優勢満了", "blue", 30_000, 30_000, "時間切れ（ラスト1答なし）", "停止位置で優勢な 🔵 青 の勝ち"],
+  ["赤の端と満了の同時", "red", 50_000, 50_000, "時間切れ（ラスト1答なし）", "停止位置で優勢な 🔴 赤 の勝ち"],
+]) {
+  test(`${name}: 指名の下段に確認つきの新操作を出し、確定で終了と3画面の公表`, () => {
+    const h = stopped(team, limit, at);
+    const state = h.mc.state;
+    const c = getSkipCandidate(state);
+    assert.equal(c.result, team);
+    // 確認前は終了せず、勝者も公表されない
+    assert.equal(state.phase, "initial_writing");
+    const html = renderControls(state);
+    assert.equal(html.match(/ラスト1答なしで確定<\/button>/g).length, 1);
+    assert.equal(html.match(/<dialog/g).length, 1);
+    assert.equal(html.match(/指名（ラスト1答→投票開始）/g).length >= 1, true);
+    // 指名ボタンより後ろ・同じ操作欄の別段
+    assert.ok(html.indexOf("actions__skip") > html.indexOf("指名（ラスト1答→投票開始）<span"));
+    const dialog = html.match(/<dialog[\s\S]*?<\/dialog>/)[0];
+    assert.match(dialog, /試合結果の確認/);
+    assert.match(dialog, /🔴 赤 vs 🔵 青/);
+    assert.ok(dialog.includes(reason), dialog);
+    assert.ok(dialog.includes(winnerText), dialog);
+    assert.match(dialog, /確定すると試合が終了します。/);
+    assert.match(dialog, /戻る/);
+    assert.match(dialog, /この結果で確定/);
+    assert.doesNotMatch(dialog, /type="radio"|票/);
+    assert.doesNotMatch(html, /winner-banner/);
+    // 送信引数は候補と厳密一致。ref を共有する再呼出しは増えない
+    const sent = [], ref = { current: null };
+    const onSend = e => { sent.push(e); return h.mc.dispatch(e); };
+    const outcome = submitResult({ event: skipEvent(c), sending: false,
+      send: e => sendOnce(ref, state, true, onSend, e), onAccepted: noop, onRejected: noop });
+    assert.equal(outcome, "accepted");
+    assert.deepEqual(sent, [{ type: "CONFIRM_WITHOUT_LAST_ANSWER", decisionId: c.decisionId, result: c.result }]);
+    assert.equal(sendOnce(ref, state, true, onSend, skipEvent(c)), "ignored");
+    assert.equal(sent.length, 1);
+    // 終了結果は候補と一致し、MC・投影・観客表示へ反映
+    const done = h.mc.state;
+    assert.equal(done.phase, "finished");
+    assert.equal(done.winner, c.result);
+    assert.equal(done.matchEndReason, c.reason);
+    assert.equal(done.votingRoundId, state.votingRoundId);
+    assert.match(renderControls(done), team === "red" ? /勝者: 🔴 赤/ : /勝者: 🔵 青/);
+    assert.equal(/（時間切れ）/.test(renderControls(done)), c.reason === "time_limit");
+    assert.doesNotMatch(renderControls(done), /ラスト1答なしで確定/);
+    const message = { type: "state", matchId: "m", ...structuredClone(h.published.at(-1)) };
+    const projection = readProjectionSnapshot(message, message.sentAt, -Infinity);
+    assert.equal(projection.state.winner, c.result);
+    assert.equal(projection.state.matchEndReason, c.reason);
+    const display = h.commands.filter(x => x.type === "SET_DISPLAY").at(-1).display;
+    assert.equal(display.winner, c.result);
+    assert.equal(display.endReason, c.reason);
+    assert.equal(h.commands.some(x => x.type === "OPEN_VOTING"), false);
+  });
+}
+
+test("指名後・権限なし・止まっていない状態では新操作を出さない", () => {
+  const h = stopped("red", null, 50_000);
+  const state = h.mc.state;
+  assert.equal(renderControls(state, { enabled: false }).includes("ラスト1答なしで確定"), false);
+  assert.equal(renderControls(state, { enabled: false }).includes("<dialog"), false);
+  // 矢印キーは指名のまま、新操作はキーに割り当てない
+  assert.deepEqual(getHotkeyActions(state).map(a => a.label), ["指名（ラスト1答→投票開始）"]);
+  h.send(nominate);
+  assert.equal(renderControls(h.mc.state).includes("ラスト1答なしで確定"), false);
+  assert.equal(h.mc.dispatch(skipEvent({ decisionId: state.decisionId, result: "red" })), false);
+  assert.ok(h.mc.lastError);
+  const moving = harness();
+  moving.send(start, first, complete);
+  assert.equal(renderControls(moving.mc.state).includes("ラスト1答なしで確定"), false);
+});
+
+test("押し返し中の満了と延長の中央一致では出さず、中央を越えて止まると出る", () => {
+  const h = pushingBack({ after() {} });
+  // 反転して延長へ入る。満了時点では新操作なし
+  h.fire(6000, 6000);
+  assert.equal(h.mc.state.progress.kind, "overtime");
+  assert.equal(renderControls(h.mc.state).includes("ラスト1答なしで確定"), false);
+  assert.equal(getSkipCandidate(h.mc.state), null);
+  assert.deepEqual(h.due(), [8001]);
+  // 中央に並んだ 8000ms では動き続け、新操作は出ない
+  assert.equal(checkTimers(h.mc.state, 8000), h.mc.state);
+  h.fire(8001, 8001);
+  assert.equal(h.mc.state.progress.kind, "last");
+  assert.equal(h.mc.state.progress.cause, "time");
+  assert.equal(getSkipCandidate(h.mc.state).result, "blue");
+  assert.match(renderControls(h.mc.state), /停止位置で優勢な 🔵 青 の勝ち/);
+});
+
+test("中央ちょうどでの満了は指名のみ", () => {
+  const h = harness(createMatch({ ...short.config, matchTimeLimitMs: 8000 }, request.red, request.blue, request.topic));
+  h.send(start, first, complete);
+  h.now = 4000;
+  h.send(nominate);
+  h.mc.onRoom(open(1));
+  h.send(manual(0, 1));
+  h.fire(8000, 8000);
+  assert.deepEqual(h.mc.state.movement, { status: "frozen", position: 50 });
+  assert.equal(getSkipCandidate(h.mc.state), null);
+  assert.equal(renderControls(h.mc.state).includes("ラスト1答なしで確定"), false);
+  assert.equal(h.mc.dispatch(skipEvent({ decisionId: h.mc.state.decisionId, result: "blue" })), false);
+});
+
+test("同一文言の拒否が続いても毎回抑止を解き、3回目の正しい確定が通る", () => {
+  for (const mode of ["skip", "decision", "lastAnswered"]) {
+    let h, event;
+    if (mode === "skip") {
+      h = stopped("red", null, 50_000);
+      event = skipEvent(getSkipCandidate(h.mc.state));
+    } else if (mode === "decision") {
+      h = stopped("red", null, 50_000);
+      h.send(nominate, manual(1, 0));
+      event = confirm("red", h.mc.state.decisionId);
+    } else {
+      h = harness(createMatch({ ...request.config, matchTimeLimitMs: 5000 }, request.red, request.blue, request.topic));
+      h.send(start);
+      h.fire(5000, 5000);
+      h.send(first, complete);
+      event = confirm("red", h.mc.state.decisionId);
+    }
+    const state = h.mc.state, ref = { current: null }, sent = [];
+    let cancels = 0, accepted = 0, tries = 0;
+    const onSend = e => { sent.push(e); return h.mc.dispatch(++tries <= 2 ? { ...e, decisionId: 0 } : e); };
+    const attempt = () => submitResult({ event, sending: false,
+      send: e => sendOnce(ref, state, true, onSend, e), onAccepted: () => accepted++, onRejected: () => cancels++ });
+    const errors = [];
+    for (let i = 0; i < 2; i++) {
+      assert.equal(attempt(), "rejected", mode);
+      assert.ok(h.mc.lastError);
+      errors.push(h.mc.lastError);
+      assert.equal(h.mc.state, state);
+      assert.equal(ref.current, null);
+    }
+    assert.equal(errors[0], errors[1]);
+    assert.equal(cancels, 2);
+    assert.equal(accepted, 0);
+    assert.equal(attempt(), "accepted", mode);
+    assert.equal(sent.length, 3);
+    assert.equal(h.mc.lastError, null);
+    assert.equal(h.mc.state.phase, "finished");
+    assert.equal(accepted, 1);
+    // 旧 state での再呼出しは無視（再送も解除もしない）
+    assert.equal(attempt(), "ignored");
+    assert.equal(sent.length, 3);
+  }
+});
+
+test("確定が拒否されても、指名・手入力の再送は抑止されない", () => {
+  const h = stopped("red", null, 50_000);
+  const state = h.mc.state, ref = { current: null };
+  const onSend = e => h.mc.dispatch(e);
+  assert.equal(sendOnce(ref, state, true, onSend, { type: "CONFIRM_WITHOUT_LAST_ANSWER", decisionId: 0, result: "red" }), "rejected");
+  assert.equal(sendOnce(ref, state, false, onSend, nominate), "ignored");
+  assert.equal(sendOnce(ref, state, true, onSend, nominate), "accepted");
+  assert.equal(h.mc.state.phase, "voting");
+  assert.equal(h.mc.dispatch({ type: "UNKNOWN" }), false);
+  assert.equal(harness(null).mc.dispatch(start), false);
+});
+
+test("切断中でも新操作はローカルで確定でき、再接続後に表示を照合する", () => {
+  const h = stopped("blue", null, 50_000);
+  h.mc.onConnectionChange(false);
+  h.commands.length = 0;
+  assert.match(renderControls(h.mc.state), /ラスト1答なしで確定/);
+  assert.equal(h.mc.dispatch(skipEvent(getSkipCandidate(h.mc.state))), true);
+  assert.deepEqual(h.commands, []);
+  h.mc.onConnectionChange(true);
+  const display = h.commands.filter(x => x.type === "SET_DISPLAY").at(-1).display;
+  assert.equal(display.winner, "blue");
+  assert.equal(display.endReason, "arrival");
+});
+
+test("投影は印付きの停止状態も、印の消えた終了状態も受信できる", () => {
+  const h = stopped("red", null, 50_000);
+  const read = () => {
+    const message = { type: "state", matchId: "m", ...structuredClone(h.published.at(-1)) };
+    return readProjectionSnapshot(message, message.sentAt, -Infinity);
+  };
+  assert.equal(read().state.skipAvailable, true);
+  const bad = structuredClone(h.published.at(-1));
+  bad.state.skipAvailable = false;
+  assert.throws(() => readProjectionSnapshot({ type: "state", matchId: "m", ...bad }, bad.sentAt, -Infinity));
+  h.mc.dispatch(skipEvent(getSkipCandidate(h.mc.state)));
+  assert.equal("skipAvailable" in read().state, false);
+  assert.equal(read().state.phase, "finished");
 });
 
 test("お題リスト 閲覧のみ（#28）", async t => {

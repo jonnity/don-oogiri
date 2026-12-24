@@ -107,6 +107,20 @@ export interface MatchState {
   qrVisible: boolean;
   /** 前進速度の倍率（デフォルト1）。config.centerToEdgeMsは変えずに、ライブ調整・リハーサル早送りに使う。 */
   speedMultiplier: number;
+  /**
+   * 通常前進・延長の前進が端到達・優勢のままの時間切れ・中央越えで止まったときに、
+   * 「ラスト1答なしで確定」を出せることの印。位置訂正・指名・終了・リセットで消える。
+   * 勝者や位置は複製せず、停止位置から都度導く（getSkipCandidate）。
+   */
+  skipAvailable?: true;
+}
+
+/** ラスト1答なしで確定するときの候補。MatchStateには格納せず、都度導出する。 */
+export interface SkipCandidate {
+  decisionId: number;
+  result: TeamId;
+  cause: Boundary;
+  reason: NonNullable<MatchState["matchEndReason"]>;
 }
 
 export type MatchEvent =
@@ -119,6 +133,8 @@ export type MatchEvent =
    * 挟むワンクッションは運用上不要と判断し、ANSWER_DONEと統合した（旧仕様は分離していた）。
    */
   | { type: "NOMINATE" }
+  /** 端到達・優勢のままの時間切れ・延長の中央越えで止まったとき、ラスト1答なしで停止位置の優勢側の勝ちを確定する。 */
+  | { type: "CONFIRM_WITHOUT_LAST_ANSWER"; decisionId: number; result: TeamId }
   | { type: "VOTE_RESULT"; redVotes: number; blueVotes: number }
   | { type: "CLOSE_VOTING"; votingRoundId: number; redVotes: number; blueVotes: number }
   | { type: "SET_TOPIC"; topic: string }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createMatch, toAudienceDisplay } from "@don-oogiri/engine";
+import { createMatch, getSkipCandidate, toAudienceDisplay } from "@don-oogiri/engine";
 import { PhaseView } from "../../audience-ui/src/PhaseView.tsx";
 import { connect, fakeRoom } from "../../server/test/support/fakeRoom.mjs";
 import { createMatchController } from "../src/matchController.ts";
@@ -336,3 +336,37 @@ test("リセット・次の試合とも受付を閉じ、次の投票で番号�
     assert.equal(h.storage.room.round.id, id + 1);
   }
 });
+
+for (const [name, at, endReason, banner] of [["優勢満了", 6000, "time_limit", /時間切れ/], ["端到達", 50000, "arrival", /🔴 赤 の勝ち/]]) {
+  test(`ラスト1答なしで確定（${name}）: 確定まで観客は待機のまま、確定後に結果を反映し受付は作らない`, async t => {
+    const h = await session(t);
+    const { mc, commands, storage } = h;
+    if (at === 50000) {
+      // 制限時間なしの別試合で端到達を作る
+      h.mc.adopt(createMatch({ ...setup.config, matchTimeLimitMs: null }, setup.red, setup.blue, setup.topic));
+    }
+    await h.send(...begin);
+    await h.fire(at, at);
+    assert.equal(mc.state.progress.kind, "last");
+    assert.equal(mc.state.skipAvailable, true);
+    assert.equal(h.audience().display.stage, "waiting");
+    assert.equal(h.audience().display.winner, null);
+    const count = commands.length;
+    const candidate = getSkipCandidate(mc.state);
+    await h.send({ type: "CONFIRM_WITHOUT_LAST_ANSWER", decisionId: candidate.decisionId, result: candidate.result });
+    assert.equal(mc.state.phase, "finished");
+    assert.equal(mc.state.winner, "red");
+    assert.equal(mc.state.matchEndReason, endReason);
+    assert.equal(mc.state.votingRoundId, 0);
+    assert.equal(commands.slice(count).some(c => c.type === "OPEN_VOTING" || c.type === "CLOSE_VOTING"), false);
+    assert.equal(storage.room.display.winner, "red");
+    assert.equal(storage.room.display.endReason, endReason);
+    assert.equal(storage.room.lastRoundId, 0);
+    const html = renderToStaticMarkup(createElement(PhaseView, { room: h.audience(), matchId: "room" }));
+    assert.match(html, banner);
+    assert.doesNotMatch(html, /決定する/);
+    // 切断中の確定→再接続後の照合は別の試験で扱う。再接続しても表示は終了のまま
+    await h.reconnect();
+    assert.equal(h.audience().display.winner, "red");
+  });
+}

@@ -1,11 +1,49 @@
 import { useEffect, useRef, useState } from "react";
-import { allowedResults, laneLeader, currentWriters, type Result, type MatchEvent, type MatchState, type RoomState, type TeamId } from "@don-oogiri/engine";
+import { allowedResults, getSkipCandidate, laneLeader, currentWriters, type Result, type MatchEvent, type MatchState, type RoomState, type SkipCandidate, type TeamId } from "@don-oogiri/engine";
 import { OFFLINE_CLOSE_MESSAGE } from "./matchController.js";
 import { describeStatus } from "./MarkerBar.js";
 
 interface MatchControlsProps {
   state: MatchState;
-  onSend: (event: MatchEvent) => void;
+  /** ローカルの試合進行が受理したら true。false は拒否（state の更新なし）。 */
+  onSend: (event: MatchEvent) => boolean | void;
+}
+
+export type SendOutcome = "ignored" | "rejected" | "accepted";
+
+/**
+ * 同じ state への二重送信を抑止して送る共通処理。React の外からも呼べるよう公開している。
+ * 拒否（onSend が false）のたびにその場で抑止を解くので、同じ文言の拒否が続いても再試行できる。
+ * 受理時は旧 state の記録を保つ（次の state は別参照なので送れる）。
+ */
+export function sendOnce(
+  lastSent: { current: MatchState | null }, state: MatchState, enabled: boolean,
+  onSend: MatchControlsProps["onSend"], event: MatchEvent,
+): SendOutcome {
+  if (!enabled || lastSent.current === state) return "ignored";
+  lastSent.current = state;
+  if (onSend(event) === false) {
+    lastSent.current = null;
+    return "rejected";
+  }
+  return "accepted";
+}
+
+/**
+ * 確認ダイアログの「この結果で確定」の処理。未選択（event が null）・送信中は何もしない。
+ * 受理なら onAccepted（送信中表示）、拒否なら onRejected（ダイアログを閉じて選択と送信中を解除）。
+ */
+export function submitResult(
+  { event, sending, send, onAccepted, onRejected }: {
+    event: MatchEvent | null; sending: boolean; send: (event: MatchEvent) => SendOutcome;
+    onAccepted: () => void; onRejected: () => void;
+  },
+): SendOutcome | "skipped" {
+  if (!event || sending) return "skipped";
+  const outcome = send(event);
+  if (outcome === "accepted") onAccepted();
+  else if (outcome === "rejected") onRejected();
+  return outcome;
 }
 
 /**
@@ -87,24 +125,22 @@ function useHotkeys(actions: HotkeyAction[], run: (action: HotkeyAction) => void
   }, [actions, run]);
 }
 
-export function MatchControls({ state, room, onSend, onCloseVoting, closing, roomReady, enabled, error }: MatchControlsProps & {
+export function MatchControls({ state, room, onSend, onCloseVoting, closing, roomReady, enabled }: MatchControlsProps & {
   room: RoomState | null;
   onCloseVoting: () => void;
   closing: number | null;
   roomReady: boolean;
   enabled: boolean;
-  error: string | null;
 }) {
   const writers = currentWriters(state);
   const actions = enabled ? getHotkeyActions(state) : [];
   const results = enabled ? allowedResults(state) : [];
+  const skip = enabled ? getSkipCandidate(state) : null;
   const lastSent = useRef<MatchState | null>(null);
-  function send(event: MatchEvent) {
-    if (!enabled || lastSent.current === state) return;
-    lastSent.current = state;
-    onSend(event);
+  function trySend(event: MatchEvent): SendOutcome {
+    return sendOnce(lastSent, state, enabled, onSend, event);
   }
-  useEffect(() => { lastSent.current = null; }, [error]);
+  function send(event: MatchEvent) { trySend(event); }
   const closeDisabled = closing !== null || !roomReady;
   function run({ intent }: HotkeyAction) {
     if (intent.kind === "event") send(intent.event);
@@ -162,8 +198,13 @@ export function MatchControls({ state, room, onSend, onCloseVoting, closing, roo
           </button>
         ))}
         {state.phase === "voting" && enabled && <VotingControls state={state} onSend={send} />}
+        {skip && (
+          <div className="actions__skip">
+            <ResultControl key={`skip-${skip.decisionId}`} state={state} skip={skip} send={trySend} />
+          </div>
+        )}
         {results.length > 0 && (
-          <ResultControl key={state.decisionId} state={state} results={results} onSend={send} error={error} />
+          <ResultControl key={state.decisionId} state={state} results={results} send={trySend} />
         )}
       </div>
 
@@ -234,13 +275,26 @@ function DecisionReason({ state }: { state: MatchState }) {
   );
 }
 
-function ResultControl({ state, results, onSend, error }: MatchControlsProps & { results: Result[]; error: string | null }) {
+/** 無投票確認の理由行と勝者行。端到達と時間切れ（同時成立・延長の中央越えを含む）の2種類。 */
+function skipTexts(state: MatchState, skip: SkipCandidate) {
+  const winner = teamLabel(state, skip.result);
+  return skip.reason === "arrival"
+    ? { reason: "端到達（ラスト1答なし）", winner: `端まで押し込んだ ${winner} の勝ち` }
+    : { reason: "時間切れ（ラスト1答なし）", winner: `停止位置で優勢な ${winner} の勝ち` };
+}
+
+function ResultControl({ state, results, skip, send }: {
+  state: MatchState; results?: Result[]; skip?: SkipCandidate; send: (event: MatchEvent) => SendOutcome;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [selected, setSelected] = useState<Result | null>(null);
   const [sending, setSending] = useState(false);
-  const result = results.length === 1 ? results[0] : selected;
+  const choices = results ?? [];
+  const result = skip ? skip.result : choices.length === 1 ? choices[0] : selected;
+  const titleId = skip ? "skip-result-title" : "result-title";
+  const texts = skip ? skipTexts(state, skip) : null;
 
   function cancel() {
     dialog.current?.close();
@@ -248,24 +302,29 @@ function ResultControl({ state, results, onSend, error }: MatchControlsProps & {
     setSelected(null);
     setSending(false);
   }
-  useEffect(() => {
-    if (error && dialog.current?.open) cancel();
-  }, [error]);
+  function confirm() {
+    const event: MatchEvent | null = !result ? null : skip
+      ? { type: "CONFIRM_WITHOUT_LAST_ANSWER", decisionId: skip.decisionId, result: skip.result }
+      : { type: "CONFIRM_MATCH_RESULT", decisionId: state.decisionId, result };
+    submitResult({ event, sending, send, onAccepted: () => setSending(true), onRejected: cancel });
+  }
 
   return (
     <>
       <button ref={trigger} onClick={() => {
         dialog.current?.showModal();
         back.current?.focus();
-      }}>勝敗を確定する</button>
-      <dialog ref={dialog} className="result-dialog" aria-labelledby="result-title"
+      }}>{skip ? "ラスト1答なしで確定" : "勝敗を確定する"}</button>
+      <dialog ref={dialog} className="result-dialog" aria-labelledby={titleId}
         onCancel={e => { e.preventDefault(); if (!sending) cancel(); }}>
-        <h2 id="result-title">試合結果の確認</h2>
+        <h2 id={titleId}>試合結果の確認</h2>
         <p>{teamLabel(state, "red")} vs {teamLabel(state, "blue")}</p>
-        {results.length === 1 ? <DecisionReason state={state} /> : (
+        {texts ? (
+          <p>{texts.reason}<br /><strong>{texts.winner}</strong></p>
+        ) : choices.length === 1 ? <DecisionReason state={state} /> : (
           <fieldset disabled={sending}>
             <legend>結果を選択</legend>
-            {results.map(choice => (
+            {choices.map(choice => (
               <label key={choice}>
                 <input type="radio" name="result" checked={selected === choice}
                   onChange={() => setSelected(choice)} />
@@ -276,11 +335,9 @@ function ResultControl({ state, results, onSend, error }: MatchControlsProps & {
         )}
         <p>確定すると試合が終了します。</p>
         <button ref={back} disabled={sending} onClick={cancel}>戻る</button>
-        <button className="button-danger" disabled={sending || !result} onClick={() => {
-          if (!result || sending) return;
-          setSending(true);
-          onSend({ type: "CONFIRM_MATCH_RESULT", decisionId: state.decisionId, result });
-        }}>{sending ? "送信中…" : "この結果で確定"}</button>
+        <button className="button-danger" disabled={sending || !result} onClick={confirm}>
+          {sending ? "送信中…" : "この結果で確定"}
+        </button>
       </dialog>
     </>
   );

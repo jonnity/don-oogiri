@@ -18,7 +18,8 @@ export interface MatchController {
   readonly room: RoomState | null;
   readonly closing: number | null;
   readonly lastError: string | null;
-  dispatch(event: MatchEvent): void;
+  /** MC 内で受理されたか（状態なし・不正遷移は false）。送信先や観客への反映は含まない。 */
+  dispatch(event: MatchEvent): boolean;
   adopt(state: MatchState): void;
   create(setup: MatchSetup): void;
   requestClose(): void;
@@ -156,14 +157,16 @@ export function createMatchController(deps: MatchControllerDeps): MatchControlle
     onChange();
   }
 
-  function dispatch(event: MatchEvent) {
-    if (!state) return;
+  function dispatch(event: MatchEvent): boolean {
+    if (!state) return false;
     try {
       update(transition(state, event, now()), event);
+      return true;
     } catch (err) {
       if (!(err instanceof IllegalTransitionError)) throw err;
       lastError = err.message;
       onChange();
+      return false;
     }
   }
 

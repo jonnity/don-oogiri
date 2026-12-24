@@ -9,6 +9,7 @@ import {
   type MatchEvent,
   type MatchState,
   type MatchSetup,
+  type SkipCandidate,
   type TeamId,
   type TeamRoster,
 } from "./types.js";
@@ -277,9 +278,43 @@ export function checkTimers(state: MatchState, now: number): MatchState {
       }, now);
     }
   }
-  return {
+  const stopped: MatchState = {
     ...state, timeLimitElapsedMs, movement: { status: "frozen", position },
     progress: { kind: "last", cause: kind === "cross" ? "time" : kind },
+  };
+  // 前進が止まった瞬間に、優勢側が進行側のままなら「ラスト1答なしで確定」の対象にする。
+  // 押し返し中の満了は上で延長へ進むのでここには来ない。中央ちょうどは対象外。
+  const leader = leaderAt(position, state.config.laneLength);
+  const fromAdvance = state.movement.status === "advancing" &&
+    (state.progress.kind === "regular" || state.progress.kind === "overtime");
+  if (fromAdvance && leader !== null && leader === advancingTeam && Number.isSafeInteger(state.decisionId + 1)) {
+    return { ...stopped, decisionId: state.decisionId + 1, skipAvailable: true };
+  }
+  return stopped;
+}
+
+/** 印（skipAvailable）だけを取り除いた状態。キーごと消す。 */
+function dropSkip(state: MatchState): MatchState {
+  const { skipAvailable: _removed, ...rest } = state;
+  return rest;
+}
+
+const WRITING_PHASES: readonly string[] = ["initial_writing", "tie_writing", "challenge_writing"];
+
+/**
+ * 「ラスト1答なしで確定」の候補。印・世代・停止位置が揃うときだけ返す。
+ * 勝者は停止位置で優勢な側（端到達は押し込んだ側）。丸めず中央と厳密比較する。
+ */
+export function getSkipCandidate(state: MatchState): SkipCandidate | null {
+  const { progress, movement, advancingTeam, defendingTeam } = state;
+  if (state.skipAvailable !== true || progress?.kind !== "last" || movement?.status !== "frozen" ||
+      !WRITING_PHASES.includes(state.phase) || !isTeam(advancingTeam) || defendingTeam !== otherTeam(advancingTeam) ||
+      !Number.isSafeInteger(state.decisionId) || state.decisionId <= 0) return null;
+  const leader = leaderAt(movement.position, state.config.laneLength);
+  if (leader === null || leader !== advancingTeam) return null;
+  return {
+    decisionId: state.decisionId, result: leader, cause: progress.cause,
+    reason: progress.cause === "edge" ? "arrival" : "time_limit",
   };
 }
 
@@ -299,7 +334,7 @@ export function allowedResults(state: MatchState): Result[] {
 
 function finish(state: MatchState, result: Result, reason: "arrival" | "time_limit", position: number): MatchState {
   return {
-    ...state, phase: "finished", progress: { kind: "inactive" },
+    ...dropSkip(state), phase: "finished", progress: { kind: "inactive" },
     advancingTeam: null, defendingTeam: null,
     winner: result === "draw" ? null : result, matchEndReason: reason,
     movement: { status: "frozen", position },
@@ -421,7 +456,7 @@ function applyNominate(state: MatchState, now: number): MatchState {
   // 制限時間の消化状況に関わらずNOMINATEは常に受理する（ラスト1答を許す）。
   // ここでadvancingが終わるため、この区間の消費分を畳み込んでおく。
   return {
-    ...state,
+    ...dropSkip(state),
     phase: "voting",
     advancingTeam: advancing, defendingTeam: writer,
     progress: solo ? { kind: "last", cause: "time" } : state.progress,
@@ -581,7 +616,9 @@ function applyCorrectMarkerPosition(
   }
   const clamped = clamp(position, 0, state.config.laneLength);
   if (state.movement.status === "frozen") {
-    const corrected: MatchState = { ...state, movement: { status: "frozen", position: clamped } };
+    // 停止位置が変わる訂正では、元の停止に付いた印を失効させる（同じ位置への訂正では残す）。
+    const kept = state.movement.position === clamped ? state : dropSkip(state);
+    const corrected: MatchState = { ...kept, movement: { status: "frozen", position: clamped } };
     const atEdge = clamped === 0 || clamped === state.config.laneLength;
     if (state.progress.kind === "regular" && atEdge) {
       return { ...corrected, progress: { kind: "last", cause: "edge" } };
@@ -615,7 +652,7 @@ function applyCorrectMarkerPosition(
  */
 function applyResetMatch(state: MatchState): MatchState {
   return {
-    ...state,
+    ...dropSkip(state),
     phase: "setup",
     teams: {
       red: { ...state.teams.red, nextRunnerIndex: 0 },
@@ -678,6 +715,13 @@ function applyEvent(current: MatchState, event: MatchEvent, now: number): MatchS
         "この結果は確定できません");
       const arrival = current.progress.kind === "decision" && current.progress.cause === "edge";
       return finish(current, event.result, arrival ? "arrival" : "time_limit", getMarkerPosition(current, now));
+    }
+    case "CONFIRM_WITHOUT_LAST_ANSWER": {
+      // 確認時の世代・結果と最新の候補が厳密に一致するときだけ受理し、最新値へ自動で差し替えない。
+      const candidate = getSkipCandidate(current);
+      requireValid(candidate !== null && isTeam(event.result) && event.decisionId === candidate.decisionId &&
+        event.result === candidate.result, "この結果は確定できません");
+      return finish(current, candidate.result, candidate.reason, getMarkerPosition(current, now));
     }
     case "NOMINATE":
       return applyNominate(current, now);
@@ -856,6 +900,14 @@ export function validateMatch(state: MatchState, now: number): void {
     }
     default:
       throw new IllegalTransitionError("invalid progress");
+  }
+  if ("skipAvailable" in state) {
+    const stoppedAtLeader = movement.status === "frozen" && advancingTeam !== null &&
+      leaderAt(movement.position, config.laneLength) === advancingTeam;
+    requireValid(state.skipAvailable === true && progress.kind === "last" && WRITING_PHASES.includes(phase) &&
+      stoppedAtLeader && Number.isSafeInteger(state.decisionId) && state.decisionId > 0 &&
+      (progress.cause !== "both" || movement.position === (advancingTeam === "red" ? config.laneLength : 0)),
+      "invalid skip mark");
   }
   nextBoundary(state);
 }

@@ -261,7 +261,7 @@ export function App() {
                 <div className="app-layout__main">
                   <MarkerBar state={state} clock={clock} />
                   <MatchTimer state={state} clock={clock} />
-                  <MatchControls state={state} room={room} onSend={sendEvent} enabled={canOperate} error={lastError}
+                  <MatchControls state={state} room={room} onSend={sendEvent} enabled={canOperate}
                     onCloseVoting={controller.requestClose} closing={controller.closing} roomReady={roomReady} />
                 </div>
                 <div className="app-layout__side">
