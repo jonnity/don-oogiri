@@ -12,11 +12,13 @@ import { describeStatus, MarkerBar } from "../src/MarkerBar.tsx";
 import { readProjectionSnapshot } from "../src/projectionChannel.ts";
 import { SetupForm } from "../src/SetupForm.tsx";
 import { PasteTopicContent } from "../src/PasteTopicDialog.tsx";
-import { parsePaste, reviewPaste } from "../src/rosterPaste.ts";
+import { PasteRosterContent } from "../src/PasteRosterDialog.tsx";
+import { swallowFollowUpClicks } from "../src/followUpGuard.ts";
+import { applyPaste, parsePaste, reviewPaste } from "../src/rosterPaste.ts";
 import { TopicList, TopicWarnings } from "../src/TopicList.tsx";
 import { appendTopics, createTopicSuccess, isAdopted, isCreated, markUsed, pickTopic, restore, summarize } from "../src/topicList.ts";
 import { readTopicList, writeTopicList } from "../src/topicStorage.ts";
-import { resolveLastMatchConfig, setLastMatchConfig, toMatchTimeLimitMs } from "../src/settings.ts";
+import { resolveLastMatchConfig, resolveParticipantRoster, setLastMatchConfig, setParticipantRoster, toMatchTimeLimitMs } from "../src/settings.ts";
 
 const request = {
   config: { laneLength: 100, centerToEdgeMs: 60_000, matchTimeLimitMs: 180_000 },
@@ -931,4 +933,229 @@ test("お題リスト T6 隔離と手入力", t => {
   const pickedState = createMatch(request.config, request.red, request.blue, pickTopic(sample.items[1]).text);
   assert.deepEqual(manualState, pickedState);
   assert.doesNotMatch(JSON.stringify(toAudienceDisplay(pickedState)), /"id":2|used|nextId/);
+});
+
+const rosterKey = "donOogiri.participantRoster";
+const pasteRows = names => names.map(name => ({ name, included: true }));
+const pasteHtml = (roster, draft, rejected = false) =>
+  renderToStaticMarkup(createElement(PasteRosterContent, { roster, draft, rejected }));
+
+test("名簿一括 T1 改行と空白", () => {
+  for (const input of ["", " \n\t\r\n　\r\uFEFF"]) assert.deepEqual(parsePaste(input), []);
+  assert.deepEqual(parsePaste("　甲 \r\n\r乙\n 1. A\t B \nhttps://example.com"),
+    ["甲", "乙", "1. A\t B", "https://example.com"]);
+  assert.deepEqual(parsePaste("\uFEFF甲　\r\n乙\r甲\n\n"), ["甲", "乙", "甲"]);
+  const variants = ["A", "a", "Ａ", "A B", "A  B", "A\tB"];
+  assert.deepEqual(parsePaste(variants.join("\n")), variants);
+  assert.deepEqual(reviewPaste([], pasteRows(variants), false).duplicates, []);
+  const many = Array.from({ length: 100 }, (_, i) => "名".repeat(200) + i);
+  for (const names of [["甲"], many]) {
+    const rows = pasteRows(parsePaste(names.join("\r\n")));
+    for (const roster of [[], ["既存"]]) {
+      assert.deepEqual(reviewPaste(roster, rows, false).names, names);
+    }
+  }
+});
+
+test("名簿一括 T2 確定と取消", t => {
+  const saved = mockSettings(t);
+  const original = ["山田"];
+  const rows = pasteRows([" 山田", "佐藤　", "佐藤"]);
+  const excluded = { name: "山田", included: false };
+  const blank = { name: "　", included: true };
+  const cases = [
+    { rows, duplicates: ["山田", "佐藤"] },
+    { rows, duplicates: ["山田", "佐藤"], approved: true, added: ["山田", "佐藤", "佐藤"] },
+    { rows: [rows[0]], duplicates: ["山田"] },
+    { rows: [excluded, rows[1], rows[2]], duplicates: ["佐藤"] },
+    { rows: [excluded, rows[1], { ...rows[2], included: false }], added: ["佐藤"] },
+    { rows: [excluded, rows[1], { ...rows[2], name: " 鈴木 " }], added: ["佐藤", "鈴木"] },
+    { rows: pasteRows(["甲", "甲", "甲", "山田"]), duplicates: ["甲", "山田"] },
+    { rows: pasteRows(["甲", "乙"]), roster: [], added: ["甲", "乙"] },
+    { rows: [blank, excluded, blank], emptyRows: [1, 3], approved: true },
+    { rows: [rows[1], { ...blank, included: false }], added: ["佐藤"] },
+    { rows: [] },
+    { rows: [excluded] },
+    { rows, approved: true, duplicates: ["山田", "佐藤"], cancel: true },
+  ];
+  for (const { roster = original, rows, approved = false, duplicates = [], emptyRows = [], added, cancel } of cases) {
+    const before = [...roster], updates = [], writes = [];
+    saved.set(rosterKey, JSON.stringify(before));
+    const review = reviewPaste(roster, rows, approved);
+    assert.deepEqual(review.duplicates, duplicates);
+    assert.deepEqual([...review.emptyRows], emptyRows);
+    const action = cancel ? { type: "cancel" } : { type: "confirm", rows, approved };
+    const result = applyPaste(roster, action, next => updates.push(next), next => {
+      writes.push(next);
+      setParticipantRoster(next);
+    });
+    assert.deepEqual(roster, before);
+    const stored = resolveParticipantRoster();
+    const html = pasteHtml(roster, { step: "review", text: "", rows, approved });
+    assert.equal(/<button[^>]*disabled[^>]*>この内容で追加/.test(html), !review.canAdd);
+    if (added) {
+      const expected = [...before, ...added];
+      assert.equal(result, "added");
+      assert.deepEqual(updates, [expected]);
+      assert.deepEqual(writes, [expected]);
+      assert.equal(updates[0], writes[0]);
+      assert.deepEqual(stored, expected);
+      assert.equal(Number(html.match(/追加対象: (\d+)人/)[1]), stored.length - before.length);
+    } else {
+      assert.equal(result, cancel ? "cancelled" : "rejected");
+      assert.deepEqual(updates, []);
+      assert.deepEqual(writes, []);
+      assert.deepEqual(stored, before);
+    }
+  }
+});
+
+test("名簿一括 T3 各段の表示", t => {
+  const saved = mockSettings(t);
+  const count = (html, pattern) => [...html.matchAll(pattern)].length;
+  for (const roster of [[], ["甲", "甲"]]) {
+    saved.set(rosterKey, JSON.stringify(roster));
+    for (const isSubmitting of [false, true]) {
+      for (const onCancel of [undefined, () => {}]) {
+        const html = renderToStaticMarkup(createElement(SetupForm, { isSubmitting, onCancel }));
+        assert.equal(count(html, /参加者名を入力して追加/g), 1);
+        assert.equal(count(html, /<button[^>]*>追加<\/button>/g), 1);
+        assert.equal(count(html, /<button type="button"[^>]*>複数行を貼り付け</g), 1);
+        assert.equal(count(html, /<datalist /g), 1);
+        assert.equal(count(html, /<option /g), roster.length);
+        assert.equal(count(html, /<li /g), roster.length);
+        assert.equal(count(html, /<button[^>]*disabled[^>]*>作成中\.\.\./g), Number(isSubmitting));
+        assert.equal(count(html, /キャンセル/g), Number(!!onCancel));
+        assert.doesNotMatch(html, /<dialog|貼り付け登録/);
+      }
+    }
+  }
+  const input = pasteHtml([], { step: "input", text: "甲\n乙" });
+  assert.match(input, /<textarea[^>]*>甲\n乙<\/textarea>/);
+  assert.equal(count(input, /内容を確認/g), 1);
+  assert.doesNotMatch(input, /追加対象|この内容で追加|入力へ戻る|同名/);
+  const checkCommon = html => {
+    assert.equal(count(html, /貼り付け登録/g), 1);
+    assert.equal(count(html, />取消<\/button>/g), 1);
+    assert.equal(count(html, /<button /g), count(html, /<button type="button"/g));
+  };
+  checkCommon(input);
+  for (const [rows, n, duplicate, approved, enabled] of [
+    [[], 0, false, false, false],
+    [[{ name: "甲", included: false }], 0, false, false, false],
+    [pasteRows(["乙"]), 1, false, false, true],
+    [pasteRows(["甲", "乙", "乙"]), 3, true, false, false],
+    [pasteRows(["甲", "乙", "乙"]), 3, true, true, true],
+    [pasteRows(["　"]), 1, false, false, false],
+  ]) {
+    const draft = { step: "review", text: "", rows, approved };
+    const html = pasteHtml(["甲"], draft);
+    checkCommon(html);
+    assert.doesNotMatch(html, /<textarea|内容を確認/);
+    assert.equal(count(html, /追加対象:/g), 1);
+    assert.match(html, new RegExp(`追加対象: ${n}人`));
+    assert.equal(count(html, /同名: 甲、乙/g), Number(duplicate));
+    assert.equal(count(html, /同名でも追加する/g), Number(duplicate));
+    assert.equal(count(html, /この内容で追加/g), 1);
+    assert.equal(count(html, /入力へ戻る/g), 1);
+    assert.equal(/<button[^>]*disabled[^>]*>この内容で追加/.test(html), !enabled);
+    rows.forEach((row, i) => {
+      for (const suffix of ["を追加", "の名前"]) {
+        assert.equal(count(html, new RegExp(`aria-label="${i + 1}行目${suffix}"`, "g")), 1);
+      }
+      if (!row.name.trim()) {
+        assert.match(html, /aria-describedby="([^"]+)".*id="\1"[^>]*>名前が空です。修正または除外してください/);
+      }
+    });
+    assert.match(pasteHtml(["甲"], draft, true), /追加できませんでした/);
+  }
+});
+
+test("名簿一括 T6 保存互換性", t => {
+  const saved = mockSettings(t);
+  for (const invalid of [undefined, "{", "null", "42", "{}"]) {
+    saved.set(rosterKey, invalid);
+    assert.deepEqual(resolveParticipantRoster(), []);
+  }
+  saved.set("donOogiri.serverUrl", "http://mc.test");
+  saved.set("donOogiri.audienceBaseUrl", "http://audience.test");
+  saved.set('donOogiri.mc.["http://mc.test","same"]', "token");
+  saved.set("donOogiri.lastMatchConfig", "{}");
+  saved.set(rosterKey, JSON.stringify([" 旧名　", null, 1, "甲", "甲", ""]));
+  const roster = resolveParticipantRoster();
+  assert.deepEqual(roster, [" 旧名　", "甲", "甲", ""]);
+  const rows = pasteRows(["旧名", "乙"]);
+  assert.deepEqual(reviewPaste(roster, rows, false).duplicates, ["旧名"]);
+  const action = { type: "confirm", rows, approved: true };
+  const expected = new Map(saved);
+  expected.set(rosterKey, JSON.stringify([" 旧名　", "甲", "甲", "", "旧名", "乙"]));
+  assert.equal(applyPaste(roster, action, () => {}, setParticipantRoster), "added");
+  assert.deepEqual(saved, expected);
+  const fail = () => { throw new Error("保存不可"); };
+  window.localStorage.getItem = fail;
+  window.localStorage.setItem = fail;
+  assert.deepEqual(resolveParticipantRoster(), []);
+  const updates = [];
+  assert.equal(applyPaste([], action, next => updates.push(next), setParticipantRoster), "added");
+  assert.deepEqual(updates, [["旧名", "乙"]]);
+  assert.deepEqual(saved, expected);
+});
+
+test("名簿一括 T7 ダイアログが閉じた直後の連打だけを背面へ届けない", () => {
+  const fake = () => {
+    const handlers = new Map();
+    const captures = [];
+    return {
+      handlers,
+      captures,
+      addEventListener: (type, fn, capture) => { captures.push([type, capture]); handlers.set(type, { fn, capture }); },
+      removeEventListener: (type, fn, capture) => {
+        assert.equal(handlers.get(type)?.fn, fn);
+        assert.equal(capture, true);
+        handlers.delete(type);
+      },
+    };
+  };
+  const send = (target, type, detail) => {
+    const log = { prevented: false, stopped: false };
+    target.handlers.get(type)?.fn({ detail, preventDefault: () => { log.prevented = true; }, stopPropagation: () => { log.stopped = true; } });
+    return log;
+  };
+  const target = fake();
+  swallowFollowUpClicks(target);
+  assert.equal(target.handlers.size, 3);
+  assert.deepEqual(target.captures, [["mousedown", true], ["mouseup", true], ["click", true]]);
+  // キー操作（detail 0）は止めない。
+  assert.deepEqual(send(target, "click", 0), { prevented: false, stopped: false });
+  // 2回目以降は止める。
+  for (const type of ["mousedown", "mouseup", "click"]) {
+    assert.deepEqual(send(target, type, 2), { prevented: true, stopped: true });
+  }
+  assert.deepEqual(send(target, "click", 3), { prevented: true, stopped: true });
+  // 最初の通常クリックは通し、以後は外れる。
+  assert.deepEqual(send(target, "mousedown", 1), { prevented: false, stopped: false });
+  assert.equal(target.handlers.size, 0);
+  // 手動解除と、detail 1 の click での解除。
+  const again = fake();
+  swallowFollowUpClicks(again)();
+  assert.equal(again.handlers.size, 0);
+  const byClick = fake();
+  swallowFollowUpClicks(byClick);
+  assert.deepEqual(send(byClick, "click", 1), { prevented: false, stopped: false });
+  assert.equal(byClick.handlers.size, 0);
+});
+
+
+test("お題一括 連打対策が名簿の貼り付けダイアログ（#23）と同じ方式である", async () => {
+  const { readFileSync } = await import("node:fs");
+  const topic = readFileSync(new URL("../src/PasteTopicDialog.tsx", import.meta.url), "utf8");
+  const list = readFileSync(new URL("../src/TopicList.tsx", import.meta.url), "utf8");
+  // 段切替直後の抑止・捕捉段階の打ち消し・閉じた後の追従クリック吸収を使う。
+  for (const part of ["afterStepChange", "onMouseDownCapture", "onClickCapture", "swallowFollowUpClicks()", "e.detail > 0 && startedOutside.current"]) {
+    assert.ok(topic.includes(part), part);
+  }
+  assert.ok(!topic.includes("onPointerDown"));
+  // 旧い document リスナーによる連打対策と、確定ボタン側の detail 判定は持たない。
+  assert.ok(!list.includes("document.addEventListener"));
+  assert.ok(!topic.includes("e.detail < 2"));
 });

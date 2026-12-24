@@ -42,22 +42,6 @@ export function TopicList({
   const topicPasteTrigger = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLOListElement>(null);
 
-  // ダイアログが閉じた直後の2回目クリックが、背面の操作（名簿の削除・試合作成など）へ届かないようにする。
-  useEffect(() => {
-    function guard(e: globalThis.MouseEvent) {
-      if (e.detail > 1 && document.activeElement === topicPasteTrigger.current) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-    }
-    document.addEventListener("mousedown", guard, true);
-    document.addEventListener("click", guard, true);
-    return () => {
-      document.removeEventListener("mousedown", guard, true);
-      document.removeEventListener("click", guard, true);
-    };
-  }, []);
-
   // 復帰でボタンが入れ替わった行の、次の操作へフォーカスを移す。
   useEffect(() => {
     if (focusId === null) return;

@@ -402,6 +402,11 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.participant-roster__paste {
+  display: block;
+  margin: 0.5rem 0 0;
+}
+
 .participant-roster__list {
   list-style: none;
   margin: 0.5rem 0 0;
@@ -414,6 +419,9 @@ button:disabled {
 .participant-roster__item {
   display: flex;
   align-items: center;
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   gap: 0.35rem;
   background: #fff;
   border: 1px solid #ccc;
@@ -423,9 +431,74 @@ button:disabled {
 }
 
 .participant-roster__item button {
+  flex-shrink: 0;
   margin: 0;
   padding: 0.1rem 0.5rem;
   font-size: 0.8rem;
+}
+
+.paste-roster {
+  box-sizing: border-box;
+  width: min(36rem, 92vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  border: 1px solid #666;
+  border-radius: 12px;
+  padding: 1.25rem;
+}
+
+.paste-roster::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.paste-roster h2 {
+  margin: 0 0 1rem;
+}
+
+.paste-roster textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 0.5rem;
+  padding: 0.5rem;
+  resize: vertical;
+  font: inherit;
+}
+
+.paste-roster input[type="checkbox"] {
+  display: inline-block;
+  width: auto;
+  margin: 0 0.5rem 0 0;
+}
+
+.paste-roster__rows {
+  padding: 0;
+}
+
+.paste-roster__rows li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.paste-roster__rows label {
+  margin: 0;
+}
+
+.paste-roster__rows input {
+  min-width: 0;
+}
+
+.paste-roster__rows .error {
+  grid-column: 1 / -1;
+}
+
+.paste-roster__warning {
+  overflow-wrap: anywhere;
+  color: #8a4800;
+  font-weight: bold;
 }
 
 .setup-form__actions {

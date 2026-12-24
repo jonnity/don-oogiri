@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { swallowFollowUpClicks } from "./followUpGuard.js";
 import { parsePaste, reviewPaste, type PasteAction, type PasteDraft, type PasteResult, type PasteRow } from "./rosterPaste.js";
 
 interface PasteTopicDialogProps {
@@ -17,6 +18,8 @@ function outside(e: MouseEvent<HTMLDialogElement>) {
 export function PasteTopicDialog({ topics, trigger, onAction }: PasteTopicDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const startedOutside = useRef(false);
+  // 開いた直後と段の切替直後は、連打の2回目以降を打ち消す。最初の通常押下で下ろす。
+  const afterStepChange = useRef(true);
   const submitted = useRef(false);
   const [draft, setDraft] = useState<PasteDraft>({ step: "input", text: "" });
   const [rejected, setRejected] = useState(false);
@@ -37,6 +40,7 @@ export function PasteTopicDialog({ topics, trigger, onAction }: PasteTopicDialog
       setRejected(true);
       return;
     }
+    swallowFollowUpClicks();
     dialog.current?.close();
     trigger.current?.focus();
   }
@@ -50,9 +54,24 @@ export function PasteTopicDialog({ topics, trigger, onAction }: PasteTopicDialog
         e.preventDefault();
         finish({ type: "cancel" });
       }}
-      onPointerDown={e => { startedOutside.current = outside(e); }}
+      onMouseDownCapture={e => {
+        // 通常のクリックの押下（detail 1）で段切替直後の抑止を解き、背景からの押下かを記録する。
+        if (e.detail === 1) afterStepChange.current = false;
+        startedOutside.current = e.detail === 1 && outside(e);
+        // 連打の2回目の押下で textarea の単語が選択され、次の打鍵で置き換わるのを防ぐ。
+        if (afterStepChange.current && e.detail > 1) e.preventDefault();
+      }}
+      onClickCapture={e => {
+        // 段の切替直後の連打の2回目が、同じ位置の背景・取消・確定に当たらないようにする。
+        if (afterStepChange.current && e.detail > 1) {
+          startedOutside.current = false;
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
       onClick={e => {
-        if (startedOutside.current && outside(e)) finish({ type: "cancel" });
+        // キー操作の click（detail 0）では取消さない。
+        if (e.detail > 0 && startedOutside.current && outside(e)) finish({ type: "cancel" });
         startedOutside.current = false;
       }}
     >
@@ -62,6 +81,7 @@ export function PasteTopicDialog({ topics, trigger, onAction }: PasteTopicDialog
         rejected={rejected}
         onChange={next => {
           setRejected(false);
+          if (next.step !== draft.step) afterStepChange.current = true;
           setDraft(next);
         }}
         onAction={finish}
@@ -163,10 +183,7 @@ export function PasteTopicContent({ topics, draft, rejected, onChange, onAction 
         <button
           type="button"
           disabled={!review.canAdd}
-          onClick={e => {
-            // 「内容を確認」の連打で同じ位置に現れた確定ボタンを押さない。
-            if (e.detail < 2) onAction({ type: "confirm", rows, approved });
-          }}
+          onClick={() => onAction({ type: "confirm", rows, approved })}
         >
           この内容で追加
         </button>
