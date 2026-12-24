@@ -12,6 +12,7 @@ import { describeStatus, MarkerBar } from "../src/MarkerBar.tsx";
 import { readProjectionSnapshot } from "../src/projectionChannel.ts";
 import { SetupForm } from "../src/SetupForm.tsx";
 import { PasteRosterContent } from "../src/PasteRosterDialog.tsx";
+import { swallowFollowUpClicks } from "../src/followUpGuard.ts";
 import { applyPaste, parsePaste, reviewPaste } from "../src/rosterPaste.ts";
 import { resolveLastMatchConfig, resolveParticipantRoster, setLastMatchConfig, setParticipantRoster, toMatchTimeLimitMs } from "../src/settings.ts";
 
@@ -807,4 +808,48 @@ test("名簿一括 T6 保存互換性", t => {
   assert.equal(applyPaste([], action, next => updates.push(next), setParticipantRoster), "added");
   assert.deepEqual(updates, [["旧名", "乙"]]);
   assert.deepEqual(saved, expected);
+});
+
+test("名簿一括 T7 ダイアログが閉じた直後の連打だけを背面へ届けない", () => {
+  const fake = () => {
+    const handlers = new Map();
+    const captures = [];
+    return {
+      handlers,
+      captures,
+      addEventListener: (type, fn, capture) => { captures.push([type, capture]); handlers.set(type, { fn, capture }); },
+      removeEventListener: (type, fn, capture) => {
+        assert.equal(handlers.get(type)?.fn, fn);
+        assert.equal(capture, true);
+        handlers.delete(type);
+      },
+    };
+  };
+  const send = (target, type, detail) => {
+    const log = { prevented: false, stopped: false };
+    target.handlers.get(type)?.fn({ detail, preventDefault: () => { log.prevented = true; }, stopPropagation: () => { log.stopped = true; } });
+    return log;
+  };
+  const target = fake();
+  swallowFollowUpClicks(target);
+  assert.equal(target.handlers.size, 3);
+  assert.deepEqual(target.captures, [["mousedown", true], ["mouseup", true], ["click", true]]);
+  // キー操作（detail 0）は止めない。
+  assert.deepEqual(send(target, "click", 0), { prevented: false, stopped: false });
+  // 2回目以降は止める。
+  for (const type of ["mousedown", "mouseup", "click"]) {
+    assert.deepEqual(send(target, type, 2), { prevented: true, stopped: true });
+  }
+  assert.deepEqual(send(target, "click", 3), { prevented: true, stopped: true });
+  // 最初の通常クリックは通し、以後は外れる。
+  assert.deepEqual(send(target, "mousedown", 1), { prevented: false, stopped: false });
+  assert.equal(target.handlers.size, 0);
+  // 手動解除と、detail 1 の click での解除。
+  const again = fake();
+  swallowFollowUpClicks(again)();
+  assert.equal(again.handlers.size, 0);
+  const byClick = fake();
+  swallowFollowUpClicks(byClick);
+  assert.deepEqual(send(byClick, "click", 1), { prevented: false, stopped: false });
+  assert.equal(byClick.handlers.size, 0);
 });

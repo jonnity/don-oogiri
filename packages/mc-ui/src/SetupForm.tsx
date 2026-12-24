@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type MouseEvent, type RefObject } from "react";
+import { useRef, useState, type FormEvent, type RefObject } from "react";
 import type { MatchSetup } from "@don-oogiri/engine";
 import { PasteRosterDialog } from "./PasteRosterDialog.js";
 import { applyPaste, type PasteAction } from "./rosterPaste.js";
@@ -61,14 +61,6 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
     return result;
   }
 
-  // ダイアログが連打の1回目で閉じた後、2回目が背面の削除や送信に届くのを防ぐ。
-  function guardPasteDoubleClick(e: MouseEvent<HTMLFormElement>) {
-    if (e.detail > 1 && document.activeElement === pasteTrigger.current) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-  }
-
   function handleTeamSizeChange(size: number) {
     setTeamSize(size);
     // 人数を変えても、既存の入力済み名前はできる範囲で保持する
@@ -125,12 +117,7 @@ export function SetupForm({ onCreate, isSubmitting, onCancel }: SetupFormProps) 
   }
 
   const form = (
-    <form
-      onSubmit={handleSubmit}
-      className="setup-form"
-      onMouseDownCapture={guardPasteDoubleClick}
-      onClickCapture={guardPasteDoubleClick}
-    >
+    <form onSubmit={handleSubmit} className="setup-form">
       <h2>試合作成</h2>
       <fieldset>
         <legend>お題</legend>
