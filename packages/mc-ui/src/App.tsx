@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { createMatch as createLocalMatch, toAudienceDisplay, type MatchSetup } from "@don-oogiri/engine";
 import { AudienceLink } from "./AudienceLink.js";
 import { createMatch } from "./api.js";
@@ -21,6 +21,13 @@ import {
   setStoredMatchId,
 } from "./settings.js";
 import { SetupForm } from "./SetupForm.js";
+import { TopicWarnings } from "./TopicList.js";
+import type { PasteAction, PasteResult } from "./rosterPaste.js";
+import {
+  appendTopics, createTopicSuccess, EMPTY_TOPIC_LIST, isCreated, restore,
+  type TopicId, type TopicListData, type TopicLoadError, type TopicPick,
+} from "./topicList.js";
+import { readTopicList, writeTopicList } from "./topicStorage.js";
 import { useLocalMatch } from "./useLocalMatch.js";
 
 export function App() {
@@ -35,6 +42,12 @@ export function App() {
   /** trueの間は既存セッション(matchId)を保持したまま次の試合のSetupFormを表示する。 */
   const [isSettingUpNewMatch, setIsSettingUpNewMatch] = useState(false);
   const [created, setCreated] = useState<{ key: string; token: string } | null>(null);
+  // お題リストは保存先から1回だけ読む。読めないときは元の値を書き換えず、手入力だけで使う。
+  const [topicInit] = useState(() => readTopicList());
+  const topicLoadError: TopicLoadError = topicInit.kind === "ok" ? null : topicInit.kind;
+  const topicsRef = useRef<TopicListData>(topicInit.kind === "ok" ? topicInit.data : EMPTY_TOPIC_LIST);
+  const [topics, setTopics] = useState<TopicListData>(topicsRef.current);
+  const [topicSaveWarning, setTopicSaveWarning] = useState(false);
   const key = serverUrl && matchId ? mcKey(serverUrl, matchId) : null;
   const stored = key && readMcToken(key);
   const mcToken = created?.key === key ? created.token : stored;
@@ -49,6 +62,34 @@ export function App() {
   const rebuilding = matchId && authorized && !state && !waiting;
   const showSetupForm = !matchId || rebuilding || (isSettingUpNewMatch && canOperate);
 
+  function updateTopics(next: TopicListData) {
+    topicsRef.current = next;
+    setTopics(next);
+  }
+
+  function saveTopics(next: TopicListData) {
+    setTopicSaveWarning(!writeTopicList(next));
+  }
+
+  function handleAppendTopics(action: PasteAction): PasteResult {
+    if (topicLoadError) return "rejected";
+    return appendTopics(topicsRef.current, action, updateTopics, saveTopics);
+  }
+
+  function handleRestoreTopic(id: TopicId) {
+    if (topicLoadError) return;
+    const next = restore(topicsRef.current, id);
+    if (next === topicsRef.current) return;
+    updateTopics(next);
+    saveTopics(next);
+  }
+
+  function topicSuccess(pick: TopicPick | null, sentTopic: string) {
+    return createTopicSuccess(
+      topicLoadError ? null : pick, sentTopic, () => topicsRef.current, updateTopics, saveTopics,
+    );
+  }
+
   function handleSaveSettings(newServerUrl: string, newAudienceBaseUrl: string) {
     setServerUrl(newServerUrl);
     setAudienceBaseUrl(newAudienceBaseUrl);
@@ -57,7 +98,7 @@ export function App() {
     setShowSettings(false);
   }
 
-  async function handleCreate(req: MatchSetup) {
+  async function handleCreate(req: MatchSetup, pick: TopicPick | null) {
     if (!serverUrl || !audienceBaseUrl) return;
     setIsCreating(true);
     setCreateError(null);
@@ -67,7 +108,9 @@ export function App() {
       const newKey = mcKey(serverUrl, res.matchId);
       storeMcToken(newKey, res.mcToken);
       setCreated({ key: newKey, token: res.mcToken });
-      setPending({ baseUrl: serverUrl, matchId: res.matchId, state: local });
+      const success = topicSuccess(pick, req.topic);
+      // 使用済みの印は、MC が試合状態を採用できた時点（useLocalMatch の adopt 後）で付ける。
+      setPending({ baseUrl: serverUrl, matchId: res.matchId, state: local, onAdopted: () => success(local.topic) });
       setMatchId(res.matchId);
       setStoredMatchId(res.matchId);
       // 試合作成のたびに毎回手動で開かせるのは運用上の手間なので、既定で自動的に開く
@@ -94,16 +137,24 @@ export function App() {
     setIsSettingUpNewMatch(true);
   }
 
-  function handleSetupSubmit(req: MatchSetup) {
+  function handleSetupSubmit(req: MatchSetup, pick: TopicPick | null) {
     setCreateError(null);
     if (!matchId) {
-      void handleCreate(req);
+      void handleCreate(req, pick);
     } else if (canOperate) {
+      const prev = controller.state;
       sendEvent({ type: "NEW_MATCH", ...req });
+      if (isCreated(prev, controller.state, controller.lastError, req.topic) && controller.state) {
+        topicSuccess(pick, req.topic)(controller.state.topic);
+      }
       if (!controller.lastError) setIsSettingUpNewMatch(false);
     } else if (roomReady) {
       try {
+        const prev = controller.state;
         controller.create(req);
+        if (isCreated(prev, controller.state, controller.lastError, req.topic) && controller.state) {
+          topicSuccess(pick, req.topic)(controller.state.topic);
+        }
       } catch (err) {
         setCreateError(err instanceof Error ? err.message : "試合を作り直せませんでした");
       }
@@ -176,11 +227,19 @@ export function App() {
       </header>
 
       {rebuilding && (
-        <p>試合の進行は保存されません。再起動・再読み込みで進行は消えます。チーム・お題を入力して試合を作り直してください（QRコードはそのまま使えます）</p>
+        <p>
+          試合の進行は保存されません。再起動・再読み込みで進行は消えます。チーム・お題を入力して試合を作り直してください（QRコードはそのまま使えます）。
+          進行中だった題は作成時に使用済みになっているので「次のお題」では入りません。同じ題で作り直すときは、手入力するか、お題リストの「戻す」→「このお題にする」で選んでください。
+        </p>
       )}
+      <TopicWarnings saveWarning={topicSaveWarning} loadError={showSetupForm ? topicLoadError : null} />
       {showSetupForm && (
         <SetupForm
           onCreate={handleSetupSubmit}
+          topics={topics.items}
+          onAppendTopics={handleAppendTopics}
+          onRestoreTopic={handleRestoreTopic}
+          topicLoadError={topicLoadError}
           isSubmitting={isCreating || (!!rebuilding && !roomReady)}
           onCancel={isSettingUpNewMatch ? () => setIsSettingUpNewMatch(false) : undefined}
         />
