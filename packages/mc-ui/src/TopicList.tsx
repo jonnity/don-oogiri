@@ -129,3 +129,36 @@ export function TopicList({
     </div>
   );
 }
+
+/**
+ * 試合中・試合後の読み取り専用お題リスト。操作ボタンは持たない（未使用に戻す操作は試合設定画面だけ）。
+ * 先頭の未使用行に「次のお題」を付ける。読取不能のときは alert にせず、一覧の位置に説明を1行出す。
+ */
+export function TopicListView({ items, loadError }: { items: readonly TopicItem[]; loadError: TopicLoadError }) {
+  if (loadError !== null) {
+    return (
+      <section className="topic-list-view" aria-label="お題リスト（閲覧のみ）">
+        <p>お題リストを読み込めないため、一覧は表示できません。</p>
+      </section>
+    );
+  }
+  const summary = summarize(items);
+  return (
+    <section className="topic-list-view" aria-label="お題リスト（閲覧のみ）">
+      <details className="topic-list">
+        <summary>お題リスト（{summary.total} 件・使用済み {summary.used}）</summary>
+        {items.length === 0 && <p>お題は登録されていません。</p>}
+        <ol className="topic-list__rows">
+          {items.map((row, i) => (
+            <li key={row.id} className={row.used ? "topic-list__row topic-list__row--used" : "topic-list__row"}>
+              <span className="topic-list__no">{i + 1}.</span>
+              <span className="topic-list__text">{row.text}</span>
+              {row.used && <span className="topic-list__badge">使用済み</span>}
+              {row === summary.next && <span className="topic-list__badge">次のお題</span>}
+            </li>
+          ))}
+        </ol>
+      </details>
+    </section>
+  );
+}

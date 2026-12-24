@@ -58,6 +58,7 @@ button:disabled {
 .match-controls,
 .ops-panel,
 .audience-link,
+.topic-list-view,
 .connection-settings {
   background: #fff;
   border: 1px solid #ddd;
