@@ -26,7 +26,7 @@ import type { PasteAction, PasteResult } from "./rosterPaste.js";
 import {
   appendTopics, createTopicSuccess, EMPTY_TOPIC_LIST, isCreated, restore,
   type TopicId, type TopicListData, type TopicLoadError, type TopicPick,
-} from "./topicList.js";
+} from "./topicListModel.js";
 import { readTopicList, writeTopicList } from "./topicStorage.js";
 import { useLocalMatch } from "./useLocalMatch.js";
 

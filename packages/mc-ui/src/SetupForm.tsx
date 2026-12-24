@@ -11,7 +11,7 @@ import {
 } from "./settings.js";
 import { TopicList } from "./TopicList.js";
 import type { PasteAction, PasteResult } from "./rosterPaste.js";
-import { pickTopic, type TopicId, type TopicItem, type TopicLoadError, type TopicPick } from "./topicList.js";
+import { pickTopic, type TopicId, type TopicItem, type TopicLoadError, type TopicPick } from "./topicListModel.js";
 
 interface SetupFormTopicProps {
   topics?: readonly TopicItem[];
